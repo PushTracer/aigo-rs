@@ -1,0 +1,15 @@
+[package]
+name = "aigo-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Device transport layer, Windows HID backend, drop-oldest frame slot, auto-reconnecting worker, and MockTransport for Byyeetek / AIGO USB LCD devices."
+
+[dependencies]
+aigo-proto = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

@@ -1,0 +1,108 @@
+<div align="center">
+  <img src="assets/icon.png" width="96" alt="AIGO-RS Icon" />
+  <h1>AIGO-RS</h1>
+  <p><strong>轻量、原生、低延迟的爱国者冰魄 R360 / Byyeetek 水冷屏控制软件（Rust + mirui）</strong></p>
+  <p><em>Lightweight native Rust + <a href="https://github.com/W-Mai/mirui">mirui</a> control center for AIGO / Byyeetek USB AIO LCD displays</em></p>
+  <p>
+    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.0.0-00dcff?style=flat-square" /></a>
+    <img alt="Rust" src="https://img.shields.io/badge/rust-1.85+-orange?style=flat-square" />
+    <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
+    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
+  </p>
+</div>
+
+---
+
+<div align="center">
+  <img src="assets/live_telemetry_preview.jpg" width="280" alt="AIGO-RS Live 320x320 Telemetry Dashboard" />
+  <br />
+  <sub>实机渲染的 320×320 平滑抗锯齿实时监控仪表盘（Segoe UI + <code>mirui 0.64</code> 矢量弧表）</sub>
+</div>
+
+## 为什么做 AIGO-RS？ / Why AIGO-RS?
+
+原版 AIGO v1.5.6 基于 Electron + Chromium + OpenCV + FFmpeg，为了驱动一块 320×320 水冷屏，整包超过 **500 MB**。**AIGO-RS** 基于开源逆向协议 [byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)，用纯 Rust + **`mirui 0.64`** + **`mirvm 0.64`** 从零实现轻量原生替代方案：
+
+| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.0.0** |
+| --- | --- | --- |
+| 技术栈 | Electron 25 + Chromium 114 + Vue | **Rust + `mirui 0.64` + `mirvm 0.64`** |
+| 主程序体积 | **500+ MB** | **`~5.1 MB`**（`aigo-rs.exe`） |
+| 推流帧率（320×320） | 23.08 FPS | **23.62 FPS（0 丢帧实测）** |
+| 单帧渲染 + JPEG 编码 | 隐藏浏览器离屏截图 | **`~1.5 ms`**（17 KB Q85） |
+| 单帧 USB HID 传输 | — | **`~4.5 ms`** |
+| 字体渲染 | 网页渲染 | **`ab_glyph` 平滑 TrueType（Segoe UI + 按需微软雅黑）** |
+| 扩展主题 | 固定模板 | **JSON OSD 编辑器 + `mirvm` `.mirx` 热重载沙箱** |
+| 硬件安全 | — | **硬拦截刷机 PID + 风扇/水泵严格只读** |
+
+## 核心特性 / Features
+
+- **4 线程低延迟架构**：UI 主线程（`mirui 0.64` `SoftbufferHost`） / 硬件采集线程 / 无头渲染与编码线程（`App::headless` + `SwRenderer`） / 独立 USB HID I/O 线程（`LatestFrameSlot` 丢旧帧 + 双优先级控制抢占 + 1 Hz 自动心跳 + 500 ms 自动重连）。
+- **只读硬件监控（零驱动安装）**：动态加载 `nvml.dll` 读取 NVIDIA GPU 温度/占用/功耗/频率/显存/风扇%；Win32 读取 CPU/内存/磁盘/网络/RSS；支持**只读**桥接 HWiNFO64 / LibreHardwareMonitor 共享内存补充 CPU 温度与水泵转速。
+- **双轨主题引擎**：
+  - **轨道 A（JSON OSD）**：内置 3 套平滑抗锯齿预设（`cyber` / `minimal` / `clock`），配套可视化选中/移动/层级/撤销重做/保存编辑器。
+  - **轨道 B（`.mirx` 插件）**：接入 `mirvm 0.64`，支持自动发现、字节码校验、文件时间戳热重载与故障隔离回退。
+- **媒体与实时投屏**：图片裁剪/缩放/旋转、GIF 解码与循环播放、纯 Rust GIF 录制、Win32 GDI 区域实时抓屏投屏、可选外部 FFmpeg 视频检测降级。
+- **完整 Windows 体验**：原生内嵌多尺寸应用图标、无黑框 GUI 子系统（带 CLI 自动 `AttachConsole`）、单实例互斥锁、系统托盘图标、开机自启（`HKCU\...\Run`）、锁屏自动息屏 / 解锁与休眠唤醒自动亮屏、简体中文 / 繁體中文 / English 三语支持。
+
+## 兼容设备 / Supported Devices (`VID 0x1D6B`)
+
+| Project Code | VID | PID | OS | 验证状态 |
+| --- | --- | --- | --- | --- |
+| **`C03P05S0273`** | **`0x1D6B`** | **`0x011D`** | **Linux** | **实机完全验证（爱国者冰魄 R360，320×320，V1.2.7）** |
+| `C03P02S1099` | `0x1D6B` | `0x0103` | Linux | 设备表已收录 |
+| `C03P04S0600` | `0x1D6B` | `0x0113` | Linux | 设备表已收录 |
+| `C03P06S0340` | `0x1D6B` | `0x0120` | Linux | 设备表已收录 |
+| `C03P07S0599` | `0x1D6B` | `0x0136` | RTOS | 设备表已收录 |
+| `C03P08S0400` | `0x1D6B` | `0x0137` | Linux | 设备表已收录 |
+| `C03P09S0273` | `0x1D6B` | `0x0138` | Linux | 设备表已收录 |
+| `C03P0AS0340` | `0x1D6B` | `0x0139` | Linux | 设备表已收录 |
+| `C03P0ES1099` | `0x1D6B` | `0x0171` | Linux | 设备表已收录 |
+| `C03P0FS0600` | `0x1D6B` | `0x0172` | Linux | 设备表已收录 |
+
+> **⚠️ 硬件安全红线 / Safety Policy**
+> - 本软件在协议层与传输层双重硬拦截固件刷机 Bootloader（**`VID 0x33C3 / PID 0x6677`**），绝不向其发送任何数据。
+> - 所有风扇、水泵与传感器接口**严格只读**，不写入任何调速/控制指令；`aigo-cli raw` 亦限制为安全白名单命令。
+
+## 快速使用 / Quick Start
+
+> 使用前请先退出原版 `AIGO.exe`（Windows HID 句柄为独占模式）。
+
+```powershell
+# 启动桌面控制台（带托盘与锁屏自动息屏）
+.\aigo-rs.exe
+
+# 无头模式直接推送实时平滑监控仪表盘到冰魄 R360
+.\aigo-rs.exe --headless-demo 60 --theme cyber     # cyber / minimal / clock / capture
+
+# 导出单帧 320x320 预览图
+.\aigo-rs.exe --export-preview preview.jpg
+
+# CLI 设备诊断与参数控制
+.\aigo-cli.exe list
+.\aigo-cli.exe probe
+.\aigo-cli.exe brightness 80
+.\aigo-cli.exe rotate 270
+.\aigo-cli.exe bench --fps 24 --secs 5
+```
+
+## 从源码构建 / Build from Source
+
+```powershell
+# 如果已安装 MSVC 工具链，直接执行：
+cargo test --workspace
+cargo build --release -p aigo-rs -p aigo-cli
+
+# 如果使用无外部 MinGW 的 x86_64-pc-windows-gnu 工具链，使用自带零下载垫片：
+.\build.ps1 test --workspace
+.\build.ps1 build --release -p aigo-rs -p aigo-cli
+```
+
+## 协议文档 / Protocol Reference
+
+完整的 USB HID 描述符、`MessageFrame` 转义/校验、`DataFrameTLV` 推流结构与实机核验指令详见：
+- 开源协议仓库：[PushTracer/byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)
+- 仓库内简化规范：[protocol.zh-CN.md](protocol.zh-CN.md)
+
+## 许可协议 / License
+
+本项目采用双许可：**MIT** 或 **Apache-2.0**（任选其一）。详见 [LICENSE-MIT](LICENSE-MIT) 与 [LICENSE-APACHE](LICENSE-APACHE)。

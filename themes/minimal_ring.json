@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "minimal_ring",
+  "name": "Minimal Ring",
+  "width": 320,
+  "height": 320,
+  "rotation": 0,
+  "target_fps": 2,
+  "background": { "type": "Solid", "rgb": [8, 10, 14] },
+  "osd_enabled": true,
+  "widgets": [
+    { "id": "main_ring", "x": 20, "y": 20, "w": 280, "h": 280, "visible": true, "z_index": 0, "kind": { "type": "ArcGauge", "key": "gpu_temp", "label": "GPU TEMP", "color": [0, 230, 180], "track_color": [24, 34, 42], "thickness": 14 } },
+    { "id": "ring_cpu", "x": 80, "y": 224, "w": 160, "h": 24, "visible": true, "z_index": 1, "kind": { "type": "Metric", "key": "cpu_usage", "prefix": "CPU ", "suffix": "", "font_size": 18, "color": [180, 220, 255] } },
+    { "id": "ring_clock", "x": 100, "y": 74, "w": 120, "h": 24, "visible": true, "z_index": 1, "kind": { "type": "Clock", "show_seconds": false, "font_size": 19, "color": [160, 180, 205] } }
+  ]
+}

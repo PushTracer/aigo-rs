@@ -1,0 +1,16 @@
+[package]
+name = "aigo-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native mirui 0.64 desktop UI (8 routes, live R360 preview, OSD theme editor, .mirx hot-reload, i18n)."
+
+[dependencies]
+aigo-proto = { workspace = true }
+aigo-transport = { workspace = true }
+aigo-telemetry = { workspace = true }
+aigo-media = { workspace = true }
+aigo-render = { workspace = true }
+mirui = { workspace = true, features = ["softbuffer"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }

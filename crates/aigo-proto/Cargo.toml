@@ -1,0 +1,15 @@
+[package]
+name = "aigo-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust (no_std + alloc) protocol framing, commands, and DataFrameTLV codec for Byyeetek / AIGO USB LCD devices."
+
+[features]
+default = ["std", "serde"]
+std = ["serde?/std", "serde_json?/std"]
+serde = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }

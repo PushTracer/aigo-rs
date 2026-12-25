@@ -1,0 +1,15 @@
+[package]
+name = "aigo-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Media decoding, cropping, GIF animation/recording, optional FFmpeg video bridge, Win32 screen capture, and persistent media library."
+
+[dependencies]
+image = { workspace = true }
+gif = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "clean_clock",
+  "name": "Clean Clock",
+  "width": 320,
+  "height": 320,
+  "rotation": 0,
+  "target_fps": 1,
+  "background": { "type": "Gradient", "top": [18, 22, 34], "bottom": [8, 10, 18] },
+  "osd_enabled": true,
+  "widgets": [
+    { "id": "big_clock", "x": 20, "y": 92, "w": 280, "h": 64, "visible": true, "z_index": 1, "kind": { "type": "Clock", "show_seconds": false, "font_size": 62, "color": [245, 248, 255] } },
+    { "id": "date_label", "x": 64, "y": 168, "w": 192, "h": 24, "visible": true, "z_index": 1, "kind": { "type": "Metric", "key": "date", "prefix": "", "suffix": "", "font_size": 18, "color": [120, 190, 255] } },
+    { "id": "footer_card", "x": 24, "y": 232, "w": 272, "h": 52, "visible": true, "z_index": 0, "kind": { "type": "Rect", "color": [20, 28, 44], "alpha": 200, "border_color": [60, 90, 140], "border_radius": 14 } },
+    { "id": "footer_cpu", "x": 40, "y": 248, "w": 112, "h": 22, "visible": true, "z_index": 2, "kind": { "type": "Metric", "key": "cpu_usage", "prefix": "CPU ", "suffix": "", "font_size": 17, "color": [0, 220, 255] } },
+    { "id": "footer_gpu", "x": 170, "y": 248, "w": 116, "h": 22, "visible": true, "z_index": 2, "kind": { "type": "Metric", "key": "gpu_temp", "prefix": "GPU ", "suffix": "", "font_size": 17, "color": [90, 240, 150] } }
+  ]
+}

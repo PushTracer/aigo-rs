@@ -1,0 +1,6 @@
+/target
+/dist
+/tools/bin
+**/*.rs.bk
+*.pdb
+assets/test_320.jpg

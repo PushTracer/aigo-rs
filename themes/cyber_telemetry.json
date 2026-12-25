@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "cyber_telemetry",
+  "name": "Cyber Telemetry",
+  "width": 320,
+  "height": 320,
+  "rotation": 0,
+  "target_fps": 2,
+  "background": { "type": "Gradient", "top": [10, 18, 30], "bottom": [4, 8, 16] },
+  "osd_enabled": true,
+  "widgets": [
+    { "id": "bg_frame", "x": 8, "y": 8, "w": 304, "h": 304, "visible": true, "z_index": 0, "kind": { "type": "Rect", "color": [12, 22, 36], "alpha": 180, "border_color": [0, 200, 255], "border_radius": 20 } },
+    { "id": "brand_label", "x": 24, "y": 20, "w": 130, "h": 24, "visible": true, "z_index": 1, "kind": { "type": "Label", "text": "AIGO-RS", "font_size": 18, "color": [0, 220, 255] } },
+    { "id": "top_clock", "x": 188, "y": 20, "w": 108, "h": 24, "visible": true, "z_index": 1, "kind": { "type": "Clock", "show_seconds": true, "font_size": 18, "color": [220, 235, 250] } },
+    { "id": "cpu_arc", "x": 20, "y": 52, "w": 132, "h": 132, "visible": true, "z_index": 2, "kind": { "type": "ArcGauge", "key": "cpu_usage", "label": "CPU", "color": [0, 220, 255], "track_color": [26, 44, 66], "thickness": 10 } },
+    { "id": "gpu_arc", "x": 168, "y": 52, "w": 132, "h": 132, "visible": true, "z_index": 2, "kind": { "type": "ArcGauge", "key": "gpu_temp", "label": "GPU", "color": [80, 240, 140], "track_color": [22, 50, 42], "thickness": 10 } },
+    { "id": "gpu_load_text", "x": 24, "y": 192, "w": 130, "h": 22, "visible": true, "z_index": 3, "kind": { "type": "Metric", "key": "gpu_usage", "prefix": "GPU Load ", "suffix": "", "font_size": 15, "color": [110, 245, 165] } },
+    { "id": "gpu_pwr_text", "x": 170, "y": 192, "w": 126, "h": 22, "visible": true, "z_index": 3, "kind": { "type": "Metric", "key": "gpu_power", "prefix": "Power ", "suffix": "", "font_size": 15, "color": [255, 200, 60] } },
+    { "id": "mem_text", "x": 24, "y": 220, "w": 272, "h": 20, "visible": true, "z_index": 3, "kind": { "type": "Metric", "key": "mem_usage", "prefix": "Memory ", "suffix": "", "font_size": 15, "color": [215, 225, 240] } },
+    { "id": "mem_bar", "x": 24, "y": 244, "w": 272, "h": 12, "visible": true, "z_index": 3, "kind": { "type": "ProgressBar", "key": "mem_usage", "fill_color": [120, 140, 255], "track_color": [28, 36, 56], "border_radius": 6 } },
+    { "id": "cpu_spark", "x": 24, "y": 266, "w": 272, "h": 34, "visible": true, "z_index": 3, "kind": { "type": "Sparkline", "key": "cpu_usage", "color": [0, 210, 255], "fill_alpha": 70 } }
+  ]
+}

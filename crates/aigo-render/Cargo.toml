@@ -1,0 +1,17 @@
+[package]
+name = "aigo-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "mirui 0.64 headless rendering pipeline, dual-track JSON OSD themes + editor, and mirvm 0.64 .mirx plugin host."
+
+[dependencies]
+aigo-telemetry = { workspace = true }
+aigo-media = { workspace = true }
+mirui = { workspace = true }
+mirvm = { workspace = true }
+image = { workspace = true }
+jpeg-encoder = { workspace = true }
+ab_glyph = { workspace = true }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
