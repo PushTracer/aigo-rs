@@ -5,6 +5,7 @@ if (-not (Test-Path $shimExe)) {
     New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
     rustc -O (Join-Path $PSScriptRoot "tools\dlltool_shim.rs") -o $shimExe
 }
-$env:Path = "$shimDir;$env:Path"
+$filteredPath = ($env:Path -split ';' | Where-Object { $_ -and $_ -notlike '*LLVM-MinGW*' }) -join ';'
+$env:Path = "$shimDir;$filteredPath"
 & cargo @args
 exit $LASTEXITCODE

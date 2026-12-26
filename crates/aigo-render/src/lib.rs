@@ -13,7 +13,10 @@ pub use editor::OsdEditorState;
 pub use mirui_headless::{encode_frame_jpeg, MiruiHeadlessSurface};
 pub use mirx_host::{LoadedMirxTheme, MirxThemeEntry, MirxThemeManager};
 pub use pipeline::{ActiveThemeSource, RenderEngine, RenderedFrame};
-pub use text_render::{draw_text_aa, has_system_fonts, normalize_font_px};
+pub use text_render::{
+    draw_text_aa, draw_text_aa_rgba, draw_text_aa_styled, font_family_label, has_system_fonts,
+    normalize_font_px, FONT_FAMILIES,
+};
 pub use theme::{
     find_preset, preset_clean_clock, preset_cyber_telemetry, preset_minimal_ring, BackgroundSpec,
     OsdWidget, ThemeManifest, WidgetKind,
@@ -122,6 +125,8 @@ mod tests {
                 font_size: 2,
                 color: [255, 255, 255],
             },
+            font_family: String::new(),
+            bold: true,
         });
         assert_eq!(editor.theme().widgets.len(), count_before + 1);
         assert!(editor.delete_selected());
@@ -172,5 +177,69 @@ mod tests {
             intermediate > 50,
             "expected smooth anti-aliased edge pixels, found {intermediate}"
         );
+    }
+
+    #[test]
+    fn multi_font_and_freeform_editor_operations() {
+        let mut rgb = vec![0u8; 320 * 100 * 3];
+        for (fam, _) in FONT_FAMILIES {
+            draw_text_aa_styled(
+                &mut rgb, 320, 100, "R360 45°C", 8, 10, 304, 80, 24.0, [0, 220, 255], fam, true, true,
+            );
+        }
+        assert!(rgb.iter().any(|&b| b > 100));
+
+        let mut editor = OsdEditorState::new(preset_cyber_telemetry());
+        let orig_count = editor.theme().widgets.len();
+        editor.add_metric_widget("gpu_freq", "CLK ", [255, 200, 60]);
+        assert_eq!(editor.theme().widgets.len(), orig_count + 1);
+        assert!(editor.cycle_selected_metric(1));
+        assert!(editor.cycle_selected_font(1));
+        assert!(editor.adjust_selected_font_size(4));
+        assert!(editor.toggle_selected_bold());
+        assert!(editor.center_selected_x());
+        assert!(editor.resize_selected(12, 6));
+        editor.begin_drag_snapshot();
+        assert!(editor.set_selected_pos_live(40, 60));
+        assert_eq!(editor.selected_widget().unwrap().x, 40);
+        assert_eq!(editor.selected_widget().unwrap().y, 60);
+        assert!(editor.undo());
+        editor.clear_widgets();
+        assert!(editor.theme().widgets.is_empty());
+        assert!(editor.undo());
+        assert!(!editor.theme().widgets.is_empty());
+
+        // New composer controls: cycle, duplicate, hide/show, sparkline, card, style param
+        assert!(editor.select_next_widget(1));
+        assert!(editor.selected_index_info().is_some());
+        let before = editor.theme().widgets.len();
+        assert!(editor.duplicate_selected());
+        assert_eq!(editor.theme().widgets.len(), before + 1);
+        assert!(editor.toggle_selected_visible());
+        assert!(!editor.selected_widget().unwrap().visible);
+        editor.add_sparkline_widget("gpu_usage", [80, 240, 140]);
+        assert!(editor.adjust_selected_style_param(2));
+        editor.add_rect_widget([16, 26, 42]);
+        assert!(editor.adjust_selected_style_param(-2));
+    }
+
+    #[test]
+    fn required_telemetry_mask_tracks_active_visible_widgets() {
+        use aigo_telemetry::TelemetryMask;
+        let mut cyber = preset_cyber_telemetry();
+        let mask = cyber.required_telemetry_mask();
+        assert!(mask.contains(TelemetryMask::CPU_USAGE));
+        assert!(mask.contains(TelemetryMask::GPU_NVML));
+        assert!(mask.contains(TelemetryMask::MEMORY));
+        assert!(mask.contains(TelemetryMask::CLOCK));
+        assert!(mask.contains(TelemetryMask::HISTORY));
+        assert!(!mask.contains(TelemetryMask::NETWORK));
+        assert!(!mask.contains(TelemetryMask::DISK));
+        assert!(!mask.contains(TelemetryMask::EXT_SENSORS));
+        assert!(!mask.contains(TelemetryMask::CPU_FREQ));
+        assert!(!mask.contains(TelemetryMask::UPTIME));
+
+        cyber.osd_enabled = false;
+        assert_eq!(cyber.required_telemetry_mask(), TelemetryMask::NONE);
     }
 }

@@ -14,6 +14,7 @@ pub enum BackgroundSpec {
     Gradient { top: [u8; 3], bottom: [u8; 3] },
     Image { path: String, crop: CropSetting },
     Gif { path: String, crop: CropSetting },
+    Video { path: String, crop: CropSetting },
     ScreenCapture { region: CaptureRegion },
 }
 
@@ -64,6 +65,10 @@ pub enum WidgetKind {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Single positioned widget in a [`ThemeManifest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OsdWidget {
@@ -74,6 +79,10 @@ pub struct OsdWidget {
     pub h: u32,
     pub visible: bool,
     pub z_index: i32,
+    #[serde(default)]
+    pub font_family: String,
+    #[serde(default = "default_true")]
+    pub bold: bool,
     pub kind: WidgetKind,
 }
 
@@ -129,6 +138,28 @@ impl ThemeManifest {
         out.sort_by_key(|w| w.z_index);
         out
     }
+
+    /// Computes the exact set of telemetry collectors required by this theme's visible widgets.
+    pub fn required_telemetry_mask(&self) -> aigo_telemetry::TelemetryMask {
+        use aigo_telemetry::TelemetryMask;
+        if !self.osd_enabled {
+            return TelemetryMask::NONE;
+        }
+        let mut mask = TelemetryMask::NONE;
+        for w in self.widgets.iter().filter(|w| w.visible) {
+            mask |= match &w.kind {
+                WidgetKind::Clock { .. } => TelemetryMask::CLOCK,
+                WidgetKind::Metric { key, .. }
+                | WidgetKind::ProgressBar { key, .. }
+                | WidgetKind::ArcGauge { key, .. } => TelemetryMask::for_metric_key(key),
+                WidgetKind::Sparkline { key, .. } => {
+                    TelemetryMask::for_metric_key(key) | TelemetryMask::HISTORY
+                }
+                WidgetKind::Label { .. } | WidgetKind::Rect { .. } => TelemetryMask::NONE,
+            };
+        }
+        mask
+    }
 }
 
 /// Returns a built-in preset by short id (`cyber`, `minimal`, `clock`).
@@ -166,6 +197,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 304,
                 visible: true,
                 z_index: 0,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Rect {
                     color: [12, 22, 36],
                     alpha: 180,
@@ -182,6 +215,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 24,
                 visible: true,
                 z_index: 1,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Label {
                     text: "AIGO-RS".to_string(),
                     font_size: 18,
@@ -196,6 +231,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 24,
                 visible: true,
                 z_index: 1,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Clock {
                     show_seconds: true,
                     font_size: 18,
@@ -211,6 +248,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 132,
                 visible: true,
                 z_index: 2,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::ArcGauge {
                     key: "cpu_usage".to_string(),
                     label: "CPU".to_string(),
@@ -228,6 +267,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 132,
                 visible: true,
                 z_index: 2,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::ArcGauge {
                     key: "gpu_temp".to_string(),
                     label: "GPU".to_string(),
@@ -245,6 +286,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 22,
                 visible: true,
                 z_index: 3,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "gpu_usage".to_string(),
                     prefix: "GPU Load ".to_string(),
@@ -261,6 +304,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 22,
                 visible: true,
                 z_index: 3,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "gpu_power".to_string(),
                     prefix: "Power ".to_string(),
@@ -278,6 +323,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 20,
                 visible: true,
                 z_index: 3,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "mem_usage".to_string(),
                     prefix: "Memory ".to_string(),
@@ -294,6 +341,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 12,
                 visible: true,
                 z_index: 3,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::ProgressBar {
                     key: "mem_usage".to_string(),
                     fill_color: [120, 140, 255],
@@ -310,6 +359,8 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 h: 34,
                 visible: true,
                 z_index: 3,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Sparkline {
                     key: "cpu_usage".to_string(),
                     color: [0, 210, 255],
@@ -341,6 +392,8 @@ pub fn preset_minimal_ring() -> ThemeManifest {
                 h: 280,
                 visible: true,
                 z_index: 0,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::ArcGauge {
                     key: "gpu_temp".to_string(),
                     label: "GPU TEMP".to_string(),
@@ -357,6 +410,8 @@ pub fn preset_minimal_ring() -> ThemeManifest {
                 h: 24,
                 visible: true,
                 z_index: 1,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "cpu_usage".to_string(),
                     prefix: "CPU ".to_string(),
@@ -373,6 +428,8 @@ pub fn preset_minimal_ring() -> ThemeManifest {
                 h: 24,
                 visible: true,
                 z_index: 1,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Clock {
                     show_seconds: false,
                     font_size: 19,
@@ -407,6 +464,8 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 h: 64,
                 visible: true,
                 z_index: 1,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Clock {
                     show_seconds: false,
                     font_size: 62,
@@ -421,6 +480,8 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 h: 24,
                 visible: true,
                 z_index: 1,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "date".to_string(),
                     prefix: String::new(),
@@ -437,6 +498,8 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 h: 52,
                 visible: true,
                 z_index: 0,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Rect {
                     color: [20, 28, 44],
                     alpha: 200,
@@ -452,6 +515,8 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 h: 22,
                 visible: true,
                 z_index: 2,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "cpu_usage".to_string(),
                     prefix: "CPU ".to_string(),
@@ -468,6 +533,8 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 h: 22,
                 visible: true,
                 z_index: 2,
+                font_family: String::new(),
+                bold: true,
                 kind: WidgetKind::Metric {
                     key: "gpu_temp".to_string(),
                     prefix: "GPU ".to_string(),

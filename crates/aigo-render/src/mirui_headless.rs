@@ -7,7 +7,7 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use mirui::prelude::*;
 use mirui::ui::widgets::Canvas;
 
-use crate::text_render::{draw_text_aa, normalize_font_px};
+use crate::text_render::{draw_text_aa_styled, normalize_font_px};
 use crate::theme::{BackgroundSpec, ThemeManifest, WidgetKind};
 
 const MAX_PREFERRED_JPEG_BYTES: usize = 35_000;
@@ -245,7 +245,7 @@ impl MiruiHeadlessSurface {
                     font_size,
                     color,
                 } => {
-                    draw_text_aa(
+                    draw_text_aa_styled(
                         &mut out_rgb,
                         bw,
                         bh,
@@ -256,7 +256,8 @@ impl MiruiHeadlessSurface {
                         widget.h,
                         normalize_font_px(*font_size),
                         *color,
-                        true,
+                        &widget.font_family,
+                        widget.bold,
                         false,
                     );
                 }
@@ -270,7 +271,7 @@ impl MiruiHeadlessSurface {
                     let text = format!("{prefix}{}{suffix}", snap.metric_by_key(key, unit));
                     let px = normalize_font_px(*font_size);
                     let centered = widget.id.starts_with("ring_") || key == "date";
-                    draw_text_aa(
+                    draw_text_aa_styled(
                         &mut out_rgb,
                         bw,
                         bh,
@@ -281,7 +282,8 @@ impl MiruiHeadlessSurface {
                         widget.h,
                         px,
                         *color,
-                        px >= 16.0,
+                        &widget.font_family,
+                        widget.bold,
                         centered,
                     );
                 }
@@ -295,7 +297,7 @@ impl MiruiHeadlessSurface {
                     } else {
                         &snap.clock_hm
                     };
-                    draw_text_aa(
+                    draw_text_aa_styled(
                         &mut out_rgb,
                         bw,
                         bh,
@@ -306,7 +308,8 @@ impl MiruiHeadlessSurface {
                         widget.h,
                         normalize_font_px(*font_size),
                         *color,
-                        true,
+                        &widget.font_family,
+                        widget.bold,
                         true,
                     );
                 }
@@ -320,7 +323,7 @@ impl MiruiHeadlessSurface {
                         (30.0, 13.0, -20, 14)
                     };
                     let mid_y = widget.y + (widget.h as i32) / 2;
-                    draw_text_aa(
+                    draw_text_aa_styled(
                         &mut out_rgb,
                         bw,
                         bh,
@@ -331,10 +334,11 @@ impl MiruiHeadlessSurface {
                         value_px as u32 + 6,
                         value_px,
                         [246, 250, 255],
-                        true,
+                        &widget.font_family,
+                        widget.bold,
                         true,
                     );
-                    draw_text_aa(
+                    draw_text_aa_styled(
                         &mut out_rgb,
                         bw,
                         bh,
@@ -345,6 +349,7 @@ impl MiruiHeadlessSurface {
                         label_px as u32 + 6,
                         label_px,
                         *color,
+                        &widget.font_family,
                         false,
                         true,
                     );

@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aigo-proto",
  "aigo-transport",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-media"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "gif 0.13.3",
  "image",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-proto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-render"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ab_glyph",
  "aigo-media",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-rs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aigo-media",
  "aigo-proto",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-telemetry"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-transport"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aigo-proto",
  "serde_json",
@@ -119,7 +119,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aigo-media",
  "aigo-proto",

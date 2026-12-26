@@ -1,9 +1,9 @@
-//! Shared UI state, navigation routes, and command messages decoupled from HID/render threads.
+//! Shared UI state, sleek 5-tab navigation routes, and command messages.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
-use aigo_media::{CaptureRegion, MediaItem};
+use aigo_media::{CaptureRegion, CropSetting, MediaItem};
 use aigo_render::{preset_cyber_telemetry, MirxThemeEntry, OsdEditorState, ThemeManifest};
 use aigo_telemetry::{SampleRate, SystemSpec, TelemetrySnapshot, TempUnit};
 use aigo_transport::DeviceStatusSnapshot;
@@ -13,29 +13,23 @@ use crate::i18n::Language;
 
 const MAX_LOG_LINES: usize = 64;
 
-/// Desktop application routes matching original AIGO v1.5.6 core screens.
+/// Streamlined 5-tab navigation combining related workflows cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppRoute {
     #[default]
     Overview,
-    Screen,
     Media,
     ThemeEditor,
     SystemInfo,
-    SystemSpec,
-    Diagnostics,
     Settings,
 }
 
 impl AppRoute {
-    pub const ALL: [AppRoute; 8] = [
+    pub const ALL: [AppRoute; 5] = [
         Self::Overview,
-        Self::Screen,
         Self::Media,
         Self::ThemeEditor,
         Self::SystemInfo,
-        Self::SystemSpec,
-        Self::Diagnostics,
         Self::Settings,
     ];
 }
@@ -54,10 +48,24 @@ pub enum UiCommand {
     ApplyPreset(String),
     ApplyTheme(ThemeManifest),
     SaveThemeJson(PathBuf),
+    SaveThemeAsNew,
+    ExportThemeDialog,
+    ImportThemeDialog,
+    LoadSavedTheme(PathBuf),
+    DeleteSavedTheme(PathBuf),
+    OpenThemesFolder,
     LoadMirx(PathBuf),
     ReloadMirx,
     StartCapture(CaptureRegion),
     StopCapture,
+    PickImageOrGif,
+    PickVideo,
+    ApplyMediaItem(PathBuf),
+    UpdateMediaCrop(CropSetting),
+    ResetMediaCrop,
+    ClearMediaBackground,
+    ToggleOsdOverlay,
+    DeleteMediaItem(String),
     ImportMedia(PathBuf),
     SetLanguage(Language),
     SetTempUnit(TempUnit),
@@ -65,6 +73,7 @@ pub enum UiCommand {
     ToggleSleepOnLock,
     ToggleAutostart,
     ToggleMinimizeToTray,
+    SetVideoFps(u8),
     SaveConfig,
 }
 
@@ -81,15 +90,22 @@ pub struct UiSharedState {
     pub preview_h: u16,
     pub render_ms: f64,
     pub jpeg_bytes: usize,
+    pub live_fps: f32,
+    pub theme_telemetry_mask: aigo_telemetry::TelemetryMask,
     pub is_capturing: bool,
+    pub active_media_label: Option<String>,
+    pub media_crop: CropSetting,
     pub ffmpeg_available: bool,
     pub media_items: Vec<MediaItem>,
     pub mirx_themes: Vec<MirxThemeEntry>,
     pub mirx_active_name: Option<String>,
     pub mirx_error: Option<String>,
+    pub saved_themes: Vec<(String, PathBuf)>,
+    pub last_save_notice: Option<String>,
     pub editor: OsdEditorState,
     pub logs: VecDeque<String>,
     pub revision: u64,
+    pub preview_revision: u64,
 }
 
 impl Default for UiSharedState {
@@ -112,15 +128,22 @@ impl UiSharedState {
             preview_h: 320,
             render_ms: 0.0,
             jpeg_bytes: 0,
+            live_fps: 0.0,
+            theme_telemetry_mask: aigo_telemetry::TelemetryMask::ALL,
             is_capturing: false,
+            active_media_label: None,
+            media_crop: CropSetting::default(),
             ffmpeg_available: false,
             media_items: Vec::new(),
             mirx_themes: Vec::new(),
             mirx_active_name: None,
             mirx_error: None,
+            saved_themes: Vec::new(),
+            last_save_notice: None,
             editor: OsdEditorState::new(preset_cyber_telemetry()),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             revision: 1,
+            preview_revision: 1,
         }
     }
 
@@ -134,5 +157,9 @@ impl UiSharedState {
 
     pub fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn bump_preview(&mut self) {
+        self.preview_revision = self.preview_revision.wrapping_add(1);
     }
 }

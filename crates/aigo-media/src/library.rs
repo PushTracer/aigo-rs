@@ -21,7 +21,7 @@ impl MediaKind {
         match ext.as_str() {
             "png" | "jpg" | "jpeg" | "bmp" | "webp" => Some(Self::Image),
             "gif" => Some(Self::Gif),
-            "mp4" | "mov" | "mkv" | "webm" | "avi" => Some(Self::Video),
+            "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" => Some(Self::Video),
             _ => None,
         }
     }

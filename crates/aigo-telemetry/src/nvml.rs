@@ -10,6 +10,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 const NVML_SUCCESS: i32 = 0;
 const NVML_TEMPERATURE_GPU: i32 = 0;
 const NVML_CLOCK_GRAPHICS: i32 = 0;
+const NVML_CLOCK_MEM: i32 = 2;
 
 #[repr(C)]
 struct NvmlUtilization {
@@ -34,6 +35,7 @@ type FnGetPower = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type FnGetClock = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> i32;
 type FnGetMemory = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
 type FnGetFan = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type FnGetPState = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
 type FnGetDriver = unsafe extern "C" fn(*mut c_char, u32) -> i32;
 
 /// Read-only GPU snapshot returned by NVML.
@@ -42,12 +44,15 @@ pub struct NvmlReading {
     pub name: String,
     pub driver_version: String,
     pub usage_pct: Option<f32>,
+    pub mem_util_pct: Option<f32>,
     pub temp_c: Option<f32>,
     pub power_w: Option<f32>,
     pub freq_mhz: Option<u32>,
+    pub mem_freq_mhz: Option<u32>,
     pub mem_used_mb: Option<u64>,
     pub mem_total_mb: Option<u64>,
     pub fan_pct: Option<u32>,
+    pub pstate: Option<u32>,
 }
 
 /// Safe RAII wrapper around dynamically loaded `nvml.dll`.
@@ -63,6 +68,7 @@ pub struct NvmlReader {
     fn_get_clock: Option<FnGetClock>,
     fn_get_memory: Option<FnGetMemory>,
     fn_get_fan: Option<FnGetFan>,
+    fn_get_pstate: Option<FnGetPState>,
 }
 
 // SAFETY: NVML calls are internally thread-safe on Windows and we own the handle inside a single worker.
@@ -159,6 +165,7 @@ impl NvmlReader {
             fn_get_clock: unsafe { load_sym(module, c"nvmlDeviceGetClockInfo") },
             fn_get_memory: unsafe { load_sym(module, c"nvmlDeviceGetMemoryInfo") },
             fn_get_fan: unsafe { load_sym(module, c"nvmlDeviceGetFanSpeed") },
+            fn_get_pstate: unsafe { load_sym(module, c"nvmlDeviceGetPerformanceState") },
         })
     }
 
@@ -188,6 +195,7 @@ impl NvmlReader {
             let mut util = NvmlUtilization { gpu: 0, memory: 0 };
             if unsafe { f(self.device, &mut util) } == NVML_SUCCESS {
                 r.usage_pct = Some(util.gpu as f32);
+                r.mem_util_pct = Some(util.memory as f32);
             }
         }
         if let Some(f) = self.fn_get_power {
@@ -200,6 +208,10 @@ impl NvmlReader {
             let mut mhz = 0u32;
             if unsafe { f(self.device, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS {
                 r.freq_mhz = Some(mhz);
+            }
+            let mut mem_mhz = 0u32;
+            if unsafe { f(self.device, NVML_CLOCK_MEM, &mut mem_mhz) } == NVML_SUCCESS {
+                r.mem_freq_mhz = Some(mem_mhz);
             }
         }
         if let Some(f) = self.fn_get_memory {
@@ -217,6 +229,12 @@ impl NvmlReader {
             let mut pct = 0u32;
             if unsafe { f(self.device, &mut pct) } == NVML_SUCCESS {
                 r.fan_pct = Some(pct);
+            }
+        }
+        if let Some(f) = self.fn_get_pstate {
+            let mut pstate = 0i32;
+            if unsafe { f(self.device, &mut pstate) } == NVML_SUCCESS && pstate >= 0 {
+                r.pstate = Some(pstate as u32);
             }
         }
 

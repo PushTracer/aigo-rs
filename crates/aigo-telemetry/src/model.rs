@@ -76,9 +76,15 @@ pub struct TelemetrySnapshot {
     pub gpu_hotspot_c: Option<f32>,
     pub gpu_power_w: Option<f32>,
     pub gpu_freq_mhz: Option<u32>,
+    #[serde(default)]
+    pub gpu_mem_freq_mhz: Option<u32>,
+    #[serde(default)]
+    pub gpu_mem_util_pct: Option<f32>,
     pub gpu_mem_used_mb: Option<u64>,
     pub gpu_mem_total_mb: Option<u64>,
     pub gpu_fan_pct: Option<u32>,
+    #[serde(default)]
+    pub gpu_pstate: Option<u32>,
 
     // Memory
     pub mem_total_mb: u64,
@@ -92,7 +98,183 @@ pub struct TelemetrySnapshot {
     pub net_tx_kbps: f32,
     pub disk_usage_pct: f32,
     pub fps: Option<u32>,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub sensor_source: Option<String>,
     pub process_rss_mb: f32,
+    #[serde(default)]
+    pub process_private_mb: f32,
+    #[serde(default)]
+    pub process_cpu_pct: f32,
+}
+
+/// Bitmask identifying which read-only telemetry collectors are currently required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TelemetryMask(pub u32);
+
+impl TelemetryMask {
+    pub const NONE: Self = Self(0);
+    pub const CLOCK: Self = Self(1 << 0);
+    pub const CPU_USAGE: Self = Self(1 << 1);
+    pub const CPU_FREQ: Self = Self(1 << 2);
+    pub const GPU_NVML: Self = Self(1 << 3);
+    pub const EXT_SENSORS: Self = Self(1 << 4);
+    pub const MEMORY: Self = Self(1 << 5);
+    pub const NETWORK: Self = Self(1 << 6);
+    pub const DISK: Self = Self(1 << 7);
+    pub const UPTIME: Self = Self(1 << 8);
+    pub const PROCESS_DIAG: Self = Self(1 << 9);
+    pub const HISTORY: Self = Self(1 << 10);
+    pub const ALL: Self = Self((1 << 11) - 1);
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Maps an OSD widget metric binding key to the collector bit(s) it requires.
+    pub fn for_metric_key(key: &str) -> Self {
+        match key {
+            "cpu_usage" => Self::CPU_USAGE,
+            "cpu_freq" => Self::CPU_FREQ,
+            "cpu_temp" | "cpu_power" | "cpu_fan" | "gpu_hotspot" | "pump_rpm" => Self::EXT_SENSORS,
+            "gpu_usage" | "gpu_temp" | "gpu_power" | "gpu_freq" | "gpu_mem_freq"
+            | "gpu_mem_util" | "gpu_mem" | "gpu_mem_pct" | "gpu_fan" | "gpu_pstate" => {
+                Self::GPU_NVML
+            }
+            "mem_usage" | "mem_used" | "mem_free" | "mem_total" => Self::MEMORY,
+            "net_rx" | "net_tx" => Self::NETWORK,
+            "disk_usage" => Self::DISK,
+            "uptime" => Self::UPTIME,
+            "clock_hm" | "clock_hms" | "date" => Self::CLOCK,
+            "rss_mb" => Self::PROCESS_DIAG,
+            _ => Self::NONE,
+        }
+    }
+
+    /// Counts active hardware/process collectors excluding `CLOCK` and `HISTORY`.
+    pub const fn active_sensor_count(self) -> u32 {
+        let sensor_bits = Self::CPU_USAGE.0
+            | Self::CPU_FREQ.0
+            | Self::GPU_NVML.0
+            | Self::EXT_SENSORS.0
+            | Self::MEMORY.0
+            | Self::NETWORK.0
+            | Self::DISK.0
+            | Self::UPTIME.0
+            | Self::PROCESS_DIAG.0;
+        (self.0 & sensor_bits).count_ones()
+    }
+
+    /// Returns a concise Chinese summary of the collectors kept alive when minimized.
+    pub fn describe_active_zh(self) -> String {
+        if self.is_empty() {
+            return "无（纯画面待机，最小化后 0 轮询）".to_string();
+        }
+        let mut names = Vec::new();
+        if self.contains(Self::CPU_USAGE) {
+            names.push("CPU");
+        }
+        if self.contains(Self::CPU_FREQ) {
+            names.push("频率");
+        }
+        if self.contains(Self::GPU_NVML) {
+            names.push("GPU");
+        }
+        if self.contains(Self::EXT_SENSORS) {
+            names.push("外接传感器");
+        }
+        if self.contains(Self::MEMORY) {
+            names.push("内存");
+        }
+        if self.contains(Self::NETWORK) {
+            names.push("网络");
+        }
+        if self.contains(Self::DISK) {
+            names.push("磁盘");
+        }
+        if self.contains(Self::UPTIME) {
+            names.push("运行时间");
+        }
+        if self.contains(Self::PROCESS_DIAG) {
+            names.push("进程诊断");
+        }
+        if names.is_empty() {
+            if self.contains(Self::CLOCK) {
+                "仅本地时钟".to_string()
+            } else {
+                "无（最小化后 0 轮询）".to_string()
+            }
+        } else {
+            format!("保留：{}", names.join(" / "))
+        }
+    }
+}
+
+impl std::ops::BitOr for TelemetryMask {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for TelemetryMask {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// Canonical catalog of bindable OSD hardware metrics: `(key, zh_label, short_prefix)`.
+pub const METRIC_CATALOG: &[(&str, &str, &str)] = &[
+    ("cpu_usage", "CPU 占用", "CPU "),
+    ("cpu_freq", "CPU 频率", "CPU "),
+    ("cpu_temp", "CPU 温度", "CPU "),
+    ("cpu_power", "CPU 功耗", "CPU "),
+    ("cpu_fan", "CPU 风扇", "FAN "),
+    ("gpu_temp", "GPU 温度", "GPU "),
+    ("gpu_usage", "GPU 负载", "GPU "),
+    ("gpu_power", "GPU 功耗", "PWR "),
+    ("gpu_freq", "GPU 核心频率", "CLK "),
+    ("gpu_mem_freq", "GPU 显存频率", "MCLK "),
+    ("gpu_mem", "GPU 显存用量", "VRAM "),
+    ("gpu_mem_pct", "GPU 显存占比", "VRAM "),
+    ("gpu_mem_util", "显存控制器负载", "MEMIO "),
+    ("gpu_fan", "GPU 风扇", "GFAN "),
+    ("gpu_hotspot", "GPU 热点", "HOT "),
+    ("gpu_pstate", "GPU 功耗档位", "P-STATE "),
+    ("mem_usage", "内存占用", "RAM "),
+    ("mem_used", "已用内存", "RAM "),
+    ("mem_free", "可用内存", "FREE "),
+    ("disk_usage", "磁盘占用", "DISK "),
+    ("net_rx", "网络下行", "DL "),
+    ("net_tx", "网络上行", "UL "),
+    ("pump_rpm", "水泵转速", "PUMP "),
+    ("clock_hm", "时间 HH:MM", ""),
+    ("clock_hms", "时间 HH:MM:SS", ""),
+    ("date", "日期", ""),
+    ("uptime", "运行时间", "UP "),
+];
+
+/// Returns the Chinese label for a metric binding key.
+pub fn metric_label_zh(key: &str) -> &'static str {
+    METRIC_CATALOG
+        .iter()
+        .find(|(k, _, _)| *k == key)
+        .map(|(_, label, _)| *label)
+        .unwrap_or("自定义")
 }
 
 impl TelemetrySnapshot {
@@ -136,6 +318,18 @@ impl TelemetrySnapshot {
                 .gpu_freq_mhz
                 .map(|m| format!("{m}MHz"))
                 .unwrap_or_else(|| "--".to_string()),
+            "gpu_mem_freq" => self
+                .gpu_mem_freq_mhz
+                .map(|m| format!("{m}MHz"))
+                .unwrap_or_else(|| "--".to_string()),
+            "gpu_mem_util" => self
+                .gpu_mem_util_pct
+                .map(|u| format!("{u:.0}%"))
+                .unwrap_or_else(|| "--".to_string()),
+            "gpu_pstate" => self
+                .gpu_pstate
+                .map(|p| format!("P{p}"))
+                .unwrap_or_else(|| "--".to_string()),
             "gpu_fan" => self
                 .gpu_fan_pct
                 .map(|p| format!("{p}%"))
@@ -144,8 +338,13 @@ impl TelemetrySnapshot {
                 (Some(u), Some(t)) if t > 0 => format!("{:.1}/{:.0}G", u as f32 / 1024.0, t as f32 / 1024.0),
                 _ => "--".to_string(),
             },
+            "gpu_mem_pct" => match (self.gpu_mem_used_mb, self.gpu_mem_total_mb) {
+                (Some(u), Some(t)) if t > 0 => format!("{:.0}%", u as f32 / t as f32 * 100.0),
+                _ => "--".to_string(),
+            },
             "mem_usage" => format!("{:.0}%", self.mem_usage_pct),
             "mem_used" => format!("{:.1}G", self.mem_used_mb as f32 / 1024.0),
+            "mem_free" => format!("{:.1}G", self.mem_free_mb as f32 / 1024.0),
             "mem_total" => format!("{:.0}G", self.mem_total_mb as f32 / 1024.0),
             "pump_rpm" => self
                 .pump_rpm
@@ -158,6 +357,11 @@ impl TelemetrySnapshot {
                 .fps
                 .map(|f| format!("{f}"))
                 .unwrap_or_else(|| "--".to_string()),
+            "uptime" => {
+                let h = self.uptime_secs / 3600;
+                let m = (self.uptime_secs % 3600) / 60;
+                format!("{h}h{m:02}m")
+            }
             "clock_hm" => self.clock_hm.clone(),
             "clock_hms" => self.clock_hms.clone(),
             "date" => self.date_str.clone(),
@@ -177,10 +381,14 @@ impl TelemetrySnapshot {
             "gpu_hotspot" => self.gpu_hotspot_c.unwrap_or(0.0) / 110.0,
             "gpu_power" => self.gpu_power_w.unwrap_or(0.0) / 350.0,
             "gpu_fan" => self.gpu_fan_pct.unwrap_or(0) as f32 / 100.0,
-            "gpu_mem" => match (self.gpu_mem_used_mb, self.gpu_mem_total_mb) {
+            "gpu_mem_util" => self.gpu_mem_util_pct.unwrap_or(0.0) / 100.0,
+            "gpu_mem" | "gpu_mem_pct" => match (self.gpu_mem_used_mb, self.gpu_mem_total_mb) {
                 (Some(u), Some(t)) if t > 0 => u as f32 / t as f32,
                 _ => 0.0,
             },
+            "cpu_freq" => self.cpu_freq_mhz.unwrap_or(0) as f32 / 6000.0,
+            "gpu_freq" => self.gpu_freq_mhz.unwrap_or(0) as f32 / 3200.0,
+            "gpu_mem_freq" => self.gpu_mem_freq_mhz.unwrap_or(0) as f32 / 16000.0,
             "mem_usage" => self.mem_usage_pct / 100.0,
             "disk_usage" => self.disk_usage_pct / 100.0,
             "net_rx" => (self.net_rx_kbps / 10_240.0).min(1.0),

@@ -3,6 +3,11 @@ name = "aigo-transport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Device transport layer, Windows HID backend, drop-oldest frame slot, auto-reconnecting worker, and MockTransport for Byyeetek / AIGO USB LCD devices."
 
 [dependencies]

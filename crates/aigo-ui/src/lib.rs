@@ -50,7 +50,7 @@ mod tests {
     #[test]
     fn ui_shared_state_logs_and_routes() {
         let mut st = UiSharedState::default();
-        assert_eq!(AppRoute::ALL.len(), 8);
+        assert_eq!(AppRoute::ALL.len(), 5);
         assert_eq!(st.route, AppRoute::Overview);
         for i in 0..80 {
             st.push_log(format!("line {i}"));

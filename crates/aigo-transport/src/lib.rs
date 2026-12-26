@@ -165,4 +165,57 @@ mod tests {
         let res = DeviceClient::spawn_with_backend(mock, cfg);
         assert!(matches!(res, Err(TransportError::SafetyBlocked(_))));
     }
+
+    #[test]
+    fn test_suspend_for_shutdown_stops_streaming_and_powers_off() {
+        let mock = MockBackend::new();
+        let cfg = ClientConfig {
+            initial_display_in_sleep: Some(false),
+            initial_timeout_secs: Some(60),
+            ..test_config()
+        };
+        let client = DeviceClient::spawn_with_backend(mock.clone(), cfg).unwrap();
+        client.wait_ready(Duration::from_secs(2)).unwrap();
+
+        {
+            let st = mock.state.lock().unwrap();
+            assert!(!st.display_in_sleep);
+            assert_eq!(st.timeout, 60);
+        }
+
+        // Start streaming
+        client.push_jpeg(vec![0xFF, 0xD8, 1, 0xFF, 0xD9], 1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.status().frames_sent < 1 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.status().realtime_enabled);
+
+        // Trigger synchronous shutdown suspend sequence
+        client.suspend_for_shutdown(false);
+        assert!(!client.status().realtime_enabled);
+
+        let frames_before = mock.state.lock().unwrap().received_frames.len();
+        client.push_jpeg(vec![0xFF, 0xD8, 2, 0xFF, 0xD9], 2);
+        thread::sleep(Duration::from_millis(80));
+        let (cmds, frames_after) = {
+            let st = mock.state.lock().unwrap();
+            (st.received_commands.clone(), st.received_frames.len())
+        };
+        assert!(cmds.iter().any(|c| c == "realtimeDisplay"));
+        assert!(cmds.iter().any(|c| c == "displayInSleep"));
+        assert!(cmds.iter().any(|c| c == "power"));
+        assert_eq!(frames_after, frames_before, "late frames must be dropped while paused");
+
+        // Resume restores streaming cleanly
+        assert_eq!(client.set_power(true).unwrap().status_code, 200);
+        client.push_jpeg(vec![0xFF, 0xD8, 3, 0xFF, 0xD9], 3);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mock.state.lock().unwrap().received_frames.len() <= frames_before
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mock.state.lock().unwrap().received_frames.len() > frames_before);
+    }
 }

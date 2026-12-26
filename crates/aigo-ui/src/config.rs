@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
 
+fn default_video_fps() -> u8 {
+    24
+}
+
 /// Serializable application settings stored at `%APPDATA%\aigo-rs\config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -25,6 +29,8 @@ pub struct AppConfig {
     pub sleep_on_lock: bool,
     pub autostart: bool,
     pub minimize_to_tray: bool,
+    #[serde(default = "default_video_fps")]
+    pub video_fps: u8,
     pub target_pid: u16,
     pub theme_dir: PathBuf,
     pub media_dir: PathBuf,
@@ -47,6 +53,7 @@ impl Default for AppConfig {
             sleep_on_lock: true,
             autostart: false,
             minimize_to_tray: true,
+            video_fps: default_video_fps(),
             target_pid: R360_PID,
             theme_dir: base.join("themes"),
             media_dir: base.join("media"),
@@ -87,4 +94,33 @@ fn default_data_dir() -> PathBuf {
         }
     }
     PathBuf::from("aigo-rs-data")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_without_video_fps_defaults_to_24() {
+        let legacy = r#"{
+            "language": "ZhCn",
+            "temp_unit": "Celsius",
+            "sample_rate": "Mid",
+            "active_theme_id": "cyber_telemetry",
+            "active_mirx_path": null,
+            "brightness": 100,
+            "rotation": 0,
+            "timeout_secs": 60,
+            "display_in_sleep": false,
+            "mode": 0,
+            "sleep_on_lock": true,
+            "autostart": false,
+            "minimize_to_tray": true,
+            "target_pid": 285,
+            "theme_dir": "themes",
+            "media_dir": "media"
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy).expect("legacy config parses");
+        assert_eq!(cfg.video_fps, 24);
+    }
 }

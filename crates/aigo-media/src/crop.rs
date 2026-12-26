@@ -51,37 +51,46 @@ pub fn fit_and_crop_rgb(
 
     let zoom = crop.zoom.clamp(0.5, 4.0);
     let fitted = match crop.fit {
-        FitMode::Stretch => img.resize_exact(tw, th, FilterType::Lanczos3).to_rgb8(),
+        FitMode::Stretch => {
+            let cw = ((src_w as f32) / zoom).round().clamp(1.0, src_w as f32) as u32;
+            let ch = ((src_h as f32) / zoom).round().clamp(1.0, src_h as f32) as u32;
+            let max_x = src_w.saturating_sub(cw) as f32;
+            let max_y = src_h.saturating_sub(ch) as f32;
+            let x0 = ((max_x * 0.5) - crop.offset_x * max_x * 0.5)
+                .round()
+                .clamp(0.0, max_x) as u32;
+            let y0 = ((max_y * 0.5) - crop.offset_y * max_y * 0.5)
+                .round()
+                .clamp(0.0, max_y) as u32;
+            img.crop_imm(x0, y0, cw, ch)
+                .resize_exact(tw, th, FilterType::Triangle)
+                .to_rgb8()
+        }
         FitMode::Contain => {
-            let scaled = img.resize(tw, th, FilterType::Lanczos3).to_rgb8();
+            let base_scale = (tw as f32 / src_w as f32).min(th as f32 / src_h as f32);
+            let sw = ((src_w as f32 * base_scale * zoom).round() as u32).max(1);
+            let sh = ((src_h as f32 * base_scale * zoom).round() as u32).max(1);
+            let scaled = img.resize_exact(sw, sh, FilterType::Triangle).to_rgb8();
             let mut canvas = RgbImage::new(tw, th);
-            let ox = ((tw.saturating_sub(scaled.width())) / 2) as i64;
-            let oy = ((th.saturating_sub(scaled.height())) / 2) as i64;
+            let pan_x = (crop.offset_x * (tw.max(sw) as f32) * 0.35).round() as i64;
+            let pan_y = (crop.offset_y * (th.max(sh) as f32) * 0.35).round() as i64;
+            let ox = (tw as i64 - sw as i64) / 2 + pan_x;
+            let oy = (th as i64 - sh as i64) / 2 + pan_y;
             imageops::overlay(&mut canvas, &scaled, ox, oy);
             canvas
         }
         FitMode::Cover => {
-            let target_ratio = tw as f64 / th as f64;
-            let src_ratio = src_w as f64 / src_h as f64;
-            let (base_cw, base_ch) = if src_ratio > target_ratio {
-                (((src_h as f64) * target_ratio).round() as u32, src_h)
-            } else {
-                (src_w, ((src_w as f64) / target_ratio).round() as u32)
-            };
-            let cw = ((base_cw as f32) / zoom).round().clamp(1.0, src_w as f32) as u32;
-            let ch = ((base_ch as f32) / zoom).round().clamp(1.0, src_h as f32) as u32;
-            let max_x = src_w.saturating_sub(cw) as f32;
-            let max_y = src_h.saturating_sub(ch) as f32;
-            let x0 = ((max_x * 0.5) + crop.offset_x * max_x * 0.5)
-                .round()
-                .clamp(0.0, max_x) as u32;
-            let y0 = ((max_y * 0.5) + crop.offset_y * max_y * 0.5)
-                .round()
-                .clamp(0.0, max_y) as u32;
-
-            img.crop_imm(x0, y0, cw, ch)
-                .resize_exact(tw, th, FilterType::Lanczos3)
-                .to_rgb8()
+            let base_scale = (tw as f32 / src_w as f32).max(th as f32 / src_h as f32);
+            let sw = ((src_w as f32 * base_scale * zoom).round() as u32).max(1);
+            let sh = ((src_h as f32 * base_scale * zoom).round() as u32).max(1);
+            let scaled = img.resize_exact(sw, sh, FilterType::Triangle).to_rgb8();
+            let mut canvas = RgbImage::new(tw, th);
+            let pan_x = (crop.offset_x * (tw.max(sw) as f32) * 0.35).round() as i64;
+            let pan_y = (crop.offset_y * (th.max(sh) as f32) * 0.35).round() as i64;
+            let ox = (tw as i64 - sw as i64) / 2 + pan_x;
+            let oy = (th as i64 - sh as i64) / 2 + pan_y;
+            imageops::overlay(&mut canvas, &scaled, ox, oy);
+            canvas
         }
     };
 

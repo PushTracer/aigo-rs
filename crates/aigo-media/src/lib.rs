@@ -7,6 +7,8 @@ pub mod crop;
 pub mod ffmpeg;
 pub mod gif_player;
 pub mod library;
+#[cfg(windows)]
+pub mod mf_video;
 
 #[cfg(windows)]
 pub use capture::{enumerate_monitors, CaptureRegion, MonitorInfo, ScreenCapturer};
@@ -16,6 +18,8 @@ pub use gif_player::{
     decode_gif_file, encode_gif_recording, AnimatedMedia, AnimatedPlayer, DecodedFrame,
 };
 pub use library::{MediaItem, MediaKind, MediaLibrary};
+#[cfg(windows)]
+pub use mf_video::LoopingVideoPlayer;
 
 #[cfg(test)]
 mod tests {

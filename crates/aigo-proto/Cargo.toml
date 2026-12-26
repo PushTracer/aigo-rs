@@ -3,6 +3,11 @@ name = "aigo-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Pure-Rust (no_std + alloc) protocol framing, commands, and DataFrameTLV codec for Byyeetek / AIGO USB LCD devices."
 
 [features]

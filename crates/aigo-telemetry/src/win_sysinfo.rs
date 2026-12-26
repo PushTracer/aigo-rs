@@ -10,19 +10,22 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
-use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
     REG_SZ,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::{
-    GetLocalTime, GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GetLocalTime, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetSystemTimes};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 
 use crate::model::SystemSpec;
 
-/// Stateful delta sampler for CPU usage and network RX/TX rates.
+/// Stateful delta sampler for CPU usage, process CPU usage, and network RX/TX rates.
 pub struct WinSysSampler {
     prev_idle: u64,
     prev_kernel: u64,
@@ -30,6 +33,10 @@ pub struct WinSysSampler {
     prev_rx: u64,
     prev_tx: u64,
     prev_net_time: Instant,
+    prev_proc_kernel: u64,
+    prev_proc_user: u64,
+    prev_proc_wall: Instant,
+    num_cpus: u32,
 }
 
 impl Default for WinSysSampler {
@@ -42,14 +49,43 @@ impl WinSysSampler {
     pub fn new() -> Self {
         let (idle, kernel, user) = read_system_times();
         let (rx, tx, _) = read_network_totals();
+        let (proc_kernel, proc_user) = read_process_times();
+        let mut sys_info: SYSTEM_INFO = unsafe { zeroed() };
+        unsafe { GetSystemInfo(&mut sys_info) };
+        let num_cpus = sys_info.dwNumberOfProcessors.max(1);
+        let now = Instant::now();
         Self {
             prev_idle: idle,
             prev_kernel: kernel,
             prev_user: user,
             prev_rx: rx,
             prev_tx: tx,
-            prev_net_time: Instant::now(),
+            prev_net_time: now,
+            prev_proc_kernel: proc_kernel,
+            prev_proc_user: proc_user,
+            prev_proc_wall: now,
+            num_cpus,
         }
+    }
+
+    /// Samples current process total CPU usage % normalized by logical core count
+    /// (matches Windows Task Manager scale, `0.0..=100.0`).
+    pub fn sample_process_cpu_pct(&mut self) -> f32 {
+        let (kernel, user) = read_process_times();
+        let now = Instant::now();
+        let d_proc = kernel
+            .saturating_sub(self.prev_proc_kernel)
+            .saturating_add(user.saturating_sub(self.prev_proc_user));
+        let wall_100ns = now.duration_since(self.prev_proc_wall).as_nanos() / 100;
+        self.prev_proc_kernel = kernel;
+        self.prev_proc_user = user;
+        self.prev_proc_wall = now;
+
+        if wall_100ns < 10_000 {
+            return 0.0;
+        }
+        ((d_proc as f64 / (wall_100ns as f64 * self.num_cpus as f64)) * 100.0).clamp(0.0, 100.0)
+            as f32
     }
 
     pub fn sample_cpu_usage(&mut self) -> f32 {
@@ -143,13 +179,90 @@ pub fn read_disk_usage_pct() -> (f32, Vec<String>) {
 
 /// Returns the current process resident working set size in MiB.
 pub fn read_process_rss_mb() -> f32 {
-    let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
-    pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    read_process_memory_mb().0
+}
+
+/// Returns `(working_set_mb, private_usage_mb)` for the current process.
+pub fn read_process_memory_mb() -> (f32, f32) {
+    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { zeroed() };
+    pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            pmc.cb,
+        )
+    };
     if ok == 0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    pmc.WorkingSetSize as f32 / (1024.0 * 1024.0)
+    let mib = 1024.0 * 1024.0;
+    (
+        pmc.WorkingSetSize as f32 / mib,
+        pmc.PrivateUsage as f32 / mib,
+    )
+}
+
+/// Returns the current system uptime in seconds.
+pub fn read_uptime_secs() -> u64 {
+    unsafe { GetTickCount64() / 1000 }
+}
+
+/// Reads the live average CPU frequency (MHz) across logical processors via `powrprof.dll`
+/// `CallNtPowerInformation(ProcessorInformation)` (strictly read-only).
+pub fn read_cpu_current_mhz() -> Option<u32> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ProcessorPowerInfo {
+        number: u32,
+        max_mhz: u32,
+        current_mhz: u32,
+        mhz_limit: u32,
+        max_idle_state: u32,
+        current_idle_state: u32,
+    }
+    type FnCallNtPowerInfo =
+        unsafe extern "system" fn(i32, *const core::ffi::c_void, u32, *mut core::ffi::c_void, u32) -> i32;
+
+    static CALL_NT_POWER_INFO: std::sync::OnceLock<Option<FnCallNtPowerInfo>> =
+        std::sync::OnceLock::new();
+    let func = (*CALL_NT_POWER_INFO.get_or_init(|| unsafe {
+        let wide: Vec<u16> = "powrprof.dll\0".encode_utf16().collect();
+        let hmod = LoadLibraryW(wide.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(hmod, c"CallNtPowerInformation".as_ptr() as *const u8)?;
+        Some(std::mem::transmute_copy::<_, FnCallNtPowerInfo>(&proc))
+    }))?;
+
+    let mut sys_info: SYSTEM_INFO = unsafe { zeroed() };
+    unsafe { GetSystemInfo(&mut sys_info) };
+    let count = sys_info.dwNumberOfProcessors.clamp(1, 256) as usize;
+    let mut infos = vec![ProcessorPowerInfo::default(); count];
+    let byte_len = (count * size_of::<ProcessorPowerInfo>()) as u32;
+    // 11 = ProcessorInformation
+    let status = unsafe {
+        func(
+            11,
+            std::ptr::null(),
+            0,
+            infos.as_mut_ptr() as *mut core::ffi::c_void,
+            byte_len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let (sum, valid) = infos
+        .iter()
+        .filter(|i| i.current_mhz > 0)
+        .fold((0u64, 0u64), |(s, c), i| (s + i.current_mhz as u64, c + 1));
+    if valid > 0 {
+        Some((sum / valid) as u32)
+    } else {
+        None
+    }
 }
 
 /// Returns `(timestamp_ms, "HH:MM", "HH:MM:SS", "YYYY-MM-DD")`.
@@ -238,6 +351,26 @@ pub fn read_static_spec(gpu_name: &str, gpu_driver: &str, gpu_vram_mb: u64) -> S
         disks,
         network_adapters: adapters,
     }
+}
+
+fn read_process_times() -> (u64, u64) {
+    let mut creation: FILETIME = unsafe { zeroed() };
+    let mut exit: FILETIME = unsafe { zeroed() };
+    let mut kernel: FILETIME = unsafe { zeroed() };
+    let mut user: FILETIME = unsafe { zeroed() };
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return (0, 0);
+    }
+    (ft_to_u64(kernel), ft_to_u64(user))
 }
 
 fn read_system_times() -> (u64, u64, u64) {

@@ -1,8 +1,10 @@
-//! Pure-Rust Windows x86_64 COFF `.rsrc` icon embedder (zero `rc.exe` / `windres.exe` needed).
+//! Pure-Rust Windows x86_64 COFF `.rsrc` icon & PerMonitorV2 DPI manifest embedder
+//! (zero `rc.exe` / `windres.exe` needed).
 //!
-//! Reads `../../assets/icon.ico` and emits `OUT_DIR/aigo_icon.o` containing:
-//! - `RT_ICON` (type 3), IDs `1..=N` (raw ICO frame payloads)
+//! Emits `OUT_DIR/aigo_rsrc.o` containing:
+//! - `RT_ICON` (type 3), IDs `1..=N` (raw ICO frame payloads, when `assets/icon.ico` exists)
 //! - `RT_GROUP_ICON` (type 14), ID `1` (`GRPICONDIR` + `GRPICONDIRENTRY[]`)
+//! - `RT_MANIFEST` (type 24), ID `1` (Windows `PerMonitorV2` DPI-awareness XML manifest)
 //! with `IMAGE_REL_AMD64_ADDR32NB` (RVA) relocations on every `IMAGE_RESOURCE_DATA_ENTRY`.
 
 use std::env;
@@ -11,7 +13,33 @@ use std::path::PathBuf;
 
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
+const RT_MANIFEST: u32 = 24;
 const LANG_NEUTRAL: u32 = 0x0409; // en-US standard default
+
+const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="PushTracer.AigoRs" type="win32"/>
+  <description>AIGO-RS Native Cooler LCD Control Center</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
 
 struct IcoFrame {
     width: u8,
@@ -34,23 +62,22 @@ fn main() {
     let ico_path = manifest_dir.join("../../assets/icon.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
-    if !ico_path.is_file() {
-        println!(
-            "cargo:warning=assets/icon.ico not found; building without embedded PE icon"
-        );
-        return;
-    }
+    let frames = if ico_path.is_file() {
+        let ico_bytes = fs::read(&ico_path).expect("read assets/icon.ico");
+        let parsed = parse_ico(&ico_bytes).expect("parse assets/icon.ico");
+        if parsed.is_empty() {
+            panic!("assets/icon.ico contains zero frames");
+        }
+        parsed
+    } else {
+        println!("cargo:warning=assets/icon.ico not found; embedding DPI manifest only");
+        Vec::new()
+    };
 
-    let ico_bytes = fs::read(&ico_path).expect("read assets/icon.ico");
-    let frames = parse_ico(&ico_bytes).expect("parse assets/icon.ico");
-    if frames.is_empty() {
-        panic!("assets/icon.ico contains zero frames");
-    }
-
-    let coff = build_rsrc_coff(&frames);
+    let coff = build_rsrc_coff(&frames, MANIFEST_XML.as_bytes());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let obj_path = out_dir.join("aigo_icon.o");
-    fs::write(&obj_path, coff).expect("write aigo_icon.o");
+    let obj_path = out_dir.join("aigo_rsrc.o");
+    fs::write(&obj_path, coff).expect("write aigo_rsrc.o");
     println!("cargo:rustc-link-arg={}", obj_path.display());
 }
 
@@ -99,124 +126,145 @@ fn parse_ico(data: &[u8]) -> Result<Vec<IcoFrame>, String> {
     Ok(frames)
 }
 
-fn build_rsrc_coff(frames: &[IcoFrame]) -> Vec<u8> {
-    // Build GRPICONDIR payload (resource type 14, id 1).
-    let mut group = Vec::with_capacity(6 + frames.len() * 14);
-    group.extend_from_slice(&0u16.to_le_bytes()); // reserved
-    group.extend_from_slice(&1u16.to_le_bytes()); // type = icon
-    group.extend_from_slice(&(frames.len() as u16).to_le_bytes());
-    for (idx, f) in frames.iter().enumerate() {
-        group.push(f.width);
-        group.push(f.height);
-        group.push(f.color_count);
-        group.push(f.reserved);
-        group.extend_from_slice(&f.planes.to_le_bytes());
-        group.extend_from_slice(&f.bit_count.to_le_bytes());
-        group.extend_from_slice(&(f.bytes.len() as u32).to_le_bytes());
-        group.extend_from_slice(&((idx + 1) as u16).to_le_bytes()); // nID = 1..=N
+fn build_rsrc_coff(frames: &[IcoFrame], manifest: &[u8]) -> Vec<u8> {
+    let n = frames.len();
+    let has_icon = n > 0;
+
+    // Build GRPICONDIR payload (resource type 14, id 1) when icon frames exist.
+    let mut group = Vec::new();
+    if has_icon {
+        group.reserve(6 + n * 14);
+        group.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        group.extend_from_slice(&1u16.to_le_bytes()); // type = icon
+        group.extend_from_slice(&(n as u16).to_le_bytes());
+        for (idx, f) in frames.iter().enumerate() {
+            group.push(f.width);
+            group.push(f.height);
+            group.push(f.color_count);
+            group.push(f.reserved);
+            group.extend_from_slice(&f.planes.to_le_bytes());
+            group.extend_from_slice(&f.bit_count.to_le_bytes());
+            group.extend_from_slice(&(f.bytes.len() as u32).to_le_bytes());
+            group.extend_from_slice(&((idx + 1) as u16).to_le_bytes()); // nID = 1..=N
+        }
     }
 
-    let n = frames.len();
-    let total_entries = n + 1; // N RT_ICON + 1 RT_GROUP_ICON
+    // Root directory entries must be strictly sorted by resource type ID:
+    // RT_ICON (3) < RT_GROUP_ICON (14) < RT_MANIFEST (24).
+    let root_count = if has_icon { 3usize } else { 1usize };
+    let total_entries = if has_icon { n + 2 } else { 1 };
 
-    // Calculate deterministic offsets inside `.rsrc`:
-    // Level 1: Root dir (16B) + 2 entries (16B) = 32B (types: 3, 14)
     let root_off = 0usize;
-    let type_icon_dir_off = 32usize; // 16 + N*8
-    let type_icon_dir_len = 16 + n * 8;
-    let type_group_dir_off = type_icon_dir_off + type_icon_dir_len; // 16 + 1*8 = 24
-    let type_group_dir_len = 24usize;
+    let mut cursor = 16 + root_count * 8;
 
-    let lang_dirs_off = type_group_dir_off + type_group_dir_len;
+    let (type_icon_dir_off, type_group_dir_off) = if has_icon {
+        let icon_off = cursor;
+        cursor += 16 + n * 8;
+        let group_off = cursor;
+        cursor += 24;
+        (icon_off, group_off)
+    } else {
+        (0, 0)
+    };
+    let type_manifest_dir_off = cursor;
+    cursor += 24;
+
+    let lang_dirs_off = cursor;
     // Each leaf lang dir: 16B header + 1 entry (8B) = 24B
     let data_entries_off = lang_dirs_off + total_entries * 24;
     let mut payload_off = data_entries_off + total_entries * 16;
-    // Align payloads to 4 bytes.
     payload_off = (payload_off + 3) & !3;
 
     let mut rsrc = vec![0u8; payload_off];
 
-    // Write Root directory (2 ID entries: RT_ICON=3, RT_GROUP_ICON=14)
-    write_dir_header(&mut rsrc, root_off, 2);
-    write_dir_entry(&mut rsrc, root_off + 16, RT_ICON, 0x8000_0000 | type_icon_dir_off as u32);
-    write_dir_entry(&mut rsrc, root_off + 24, RT_GROUP_ICON, 0x8000_0000 | type_group_dir_off as u32);
-
-    // Write RT_ICON name/id directory (N entries: 1..=N)
-    write_dir_header(&mut rsrc, type_icon_dir_off, n as u16);
-    for i in 0..n {
-        let lang_off = lang_dirs_off + i * 24;
+    // Write Level 1 Root directory (sorted ascending by type ID)
+    write_dir_header(&mut rsrc, root_off, root_count as u16);
+    if has_icon {
         write_dir_entry(
             &mut rsrc,
-            type_icon_dir_off + 16 + i * 8,
-            (i + 1) as u32,
-            0x8000_0000 | lang_off as u32,
+            root_off + 16,
+            RT_ICON,
+            0x8000_0000 | type_icon_dir_off as u32,
+        );
+        write_dir_entry(
+            &mut rsrc,
+            root_off + 24,
+            RT_GROUP_ICON,
+            0x8000_0000 | type_group_dir_off as u32,
+        );
+        write_dir_entry(
+            &mut rsrc,
+            root_off + 32,
+            RT_MANIFEST,
+            0x8000_0000 | type_manifest_dir_off as u32,
+        );
+    } else {
+        write_dir_entry(
+            &mut rsrc,
+            root_off + 16,
+            RT_MANIFEST,
+            0x8000_0000 | type_manifest_dir_off as u32,
         );
     }
 
-    // Write RT_GROUP_ICON name/id directory (1 entry: id 1)
-    write_dir_header(&mut rsrc, type_group_dir_off, 1);
-    let group_lang_off = lang_dirs_off + n * 24;
+    let mut reloc_offsets = Vec::with_capacity(total_entries);
+    let mut leaf_idx = 0usize;
+
+    if has_icon {
+        // Level 2 RT_ICON directory (IDs 1..=N)
+        write_dir_header(&mut rsrc, type_icon_dir_off, n as u16);
+        for (i, f) in frames.iter().enumerate() {
+            let lang_off = lang_dirs_off + leaf_idx * 24;
+            let data_ent_off = data_entries_off + leaf_idx * 16;
+            write_dir_entry(
+                &mut rsrc,
+                type_icon_dir_off + 16 + i * 8,
+                (i + 1) as u32,
+                0x8000_0000 | lang_off as u32,
+            );
+            append_leaf(&mut rsrc, lang_off, data_ent_off, &f.bytes, &mut reloc_offsets);
+            leaf_idx += 1;
+        }
+
+        // Level 2 RT_GROUP_ICON directory (ID 1)
+        write_dir_header(&mut rsrc, type_group_dir_off, 1);
+        let group_lang_off = lang_dirs_off + leaf_idx * 24;
+        let group_data_ent_off = data_entries_off + leaf_idx * 16;
+        write_dir_entry(
+            &mut rsrc,
+            type_group_dir_off + 16,
+            1,
+            0x8000_0000 | group_lang_off as u32,
+        );
+        append_leaf(
+            &mut rsrc,
+            group_lang_off,
+            group_data_ent_off,
+            &group,
+            &mut reloc_offsets,
+        );
+        leaf_idx += 1;
+    }
+
+    // Level 2 RT_MANIFEST directory (ID 1)
+    write_dir_header(&mut rsrc, type_manifest_dir_off, 1);
+    let manifest_lang_off = lang_dirs_off + leaf_idx * 24;
+    let manifest_data_ent_off = data_entries_off + leaf_idx * 16;
     write_dir_entry(
         &mut rsrc,
-        type_group_dir_off + 16,
+        type_manifest_dir_off + 16,
         1,
-        0x8000_0000 | group_lang_off as u32,
+        0x8000_0000 | manifest_lang_off as u32,
+    );
+    append_leaf(
+        &mut rsrc,
+        manifest_lang_off,
+        manifest_data_ent_off,
+        manifest,
+        &mut reloc_offsets,
     );
 
-    // Write Level 3 lang dirs, IMAGE_RESOURCE_DATA_ENTRY structs, payloads, and relocations.
-    let mut reloc_offsets = Vec::with_capacity(total_entries);
-
-    for (i, f) in frames.iter().enumerate() {
-        let lang_off = lang_dirs_off + i * 24;
-        let data_ent_off = data_entries_off + i * 16;
-        write_dir_header(&mut rsrc, lang_off, 1);
-        write_dir_entry(&mut rsrc, lang_off + 16, LANG_NEUTRAL, data_ent_off as u32);
-
-        let cur_payload_off = rsrc.len();
-        rsrc.extend_from_slice(&f.bytes);
-        while rsrc.len() % 4 != 0 {
-            rsrc.push(0);
-        }
-
-        // IMAGE_RESOURCE_DATA_ENTRY: OffsetToData (RVA via relocation), Size, CodePage, Reserved
-        write_u32(&mut rsrc, data_ent_off, cur_payload_off as u32);
-        write_u32(&mut rsrc, data_ent_off + 4, f.bytes.len() as u32);
-        write_u32(&mut rsrc, data_ent_off + 8, 0);
-        write_u32(&mut rsrc, data_ent_off + 12, 0);
-        reloc_offsets.push(data_ent_off as u32);
-    }
-
-    // Group icon leaf (index n)
-    {
-        let data_ent_off = data_entries_off + n * 16;
-        write_dir_header(&mut rsrc, group_lang_off, 1);
-        write_dir_entry(
-            &mut rsrc,
-            group_lang_off + 16,
-            LANG_NEUTRAL,
-            data_ent_off as u32,
-        );
-
-        let cur_payload_off = rsrc.len();
-        rsrc.extend_from_slice(&group);
-        while rsrc.len() % 4 != 0 {
-            rsrc.push(0);
-        }
-
-        write_u32(&mut rsrc, data_ent_off, cur_payload_off as u32);
-        write_u32(&mut rsrc, data_ent_off + 4, group.len() as u32);
-        write_u32(&mut rsrc, data_ent_off + 8, 0);
-        write_u32(&mut rsrc, data_ent_off + 12, 0);
-        reloc_offsets.push(data_ent_off as u32);
-    }
-
     // Assemble x86_64 COFF object file:
-    // - COFF header (20B)
-    // - 1 section header: `.rsrc` (40B)
-    // - Section raw data (`rsrc`)
-    // - Relocations (`reloc_offsets.len() * 10B`)
-    // - Symbol table: 1 symbol `.rsrc` (18B)
-    // - String table size (4B = 4)
     let raw_data_ptr = 20 + 40;
     let reloc_ptr = raw_data_ptr + rsrc.len();
     let symtab_ptr = reloc_ptr + reloc_offsets.len() * 10;
@@ -268,8 +316,30 @@ fn build_rsrc_coff(frames: &[IcoFrame]) -> Vec<u8> {
     obj
 }
 
+fn append_leaf(
+    rsrc: &mut Vec<u8>,
+    lang_off: usize,
+    data_ent_off: usize,
+    payload: &[u8],
+    reloc_offsets: &mut Vec<u32>,
+) {
+    write_dir_header(rsrc, lang_off, 1);
+    write_dir_entry(rsrc, lang_off + 16, LANG_NEUTRAL, data_ent_off as u32);
+
+    let cur_payload_off = rsrc.len();
+    rsrc.extend_from_slice(payload);
+    while rsrc.len() % 4 != 0 {
+        rsrc.push(0);
+    }
+
+    write_u32(rsrc, data_ent_off, cur_payload_off as u32);
+    write_u32(rsrc, data_ent_off + 4, payload.len() as u32);
+    write_u32(rsrc, data_ent_off + 8, 0);
+    write_u32(rsrc, data_ent_off + 12, 0);
+    reloc_offsets.push(data_ent_off as u32);
+}
+
 fn write_dir_header(buf: &mut [u8], off: usize, num_id_entries: u16) {
-    // Characteristics(4), TimeDateStamp(4), Major(2), Minor(2), NumNamed(2), NumId(2)
     buf[off..off + 14].fill(0);
     buf[off + 14..off + 16].copy_from_slice(&num_id_entries.to_le_bytes());
 }

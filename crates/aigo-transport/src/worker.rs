@@ -48,6 +48,8 @@ pub struct ClientConfig {
     pub control_timeout: Duration,
     pub write_timeout: Duration,
     pub auto_enable_realtime: bool,
+    pub initial_display_in_sleep: Option<bool>,
+    pub initial_timeout_secs: Option<u32>,
 }
 
 impl Default for ClientConfig {
@@ -60,6 +62,8 @@ impl Default for ClientConfig {
             control_timeout: Duration::from_millis(1500),
             write_timeout: Duration::from_millis(1000),
             auto_enable_realtime: true,
+            initial_display_in_sleep: None,
+            initial_timeout_secs: None,
         }
     }
 }
@@ -135,6 +139,7 @@ impl WakeSignal {
 struct SharedState {
     wake: WakeSignal,
     shutdown: AtomicBool,
+    streaming_paused: AtomicBool,
     control_queue: Mutex<VecDeque<ControlJob>>,
     frame_slot: LatestFrameSlot,
     status: Mutex<DeviceStatusSnapshot>,
@@ -208,6 +213,7 @@ impl DeviceClient {
         let shared = Arc::new(SharedState {
             wake: WakeSignal::new(),
             shutdown: AtomicBool::new(false),
+            streaming_paused: AtomicBool::new(false),
             control_queue: Mutex::new(VecDeque::new()),
             frame_slot: LatestFrameSlot::new(),
             status: Mutex::new(DeviceStatusSnapshot::default()),
@@ -276,6 +282,16 @@ impl DeviceClient {
 
     /// Sends a high-priority control request and waits for the decoded response.
     pub fn send_request(&self, req: ControlRequest) -> Result<ControlResponse, TransportError> {
+        let wait_limit = self.control_timeout + Duration::from_secs(2);
+        self.send_request_timeout(req, wait_limit)
+    }
+
+    /// Sends a high-priority control request with an explicit caller wait timeout.
+    pub fn send_request_timeout(
+        &self,
+        req: ControlRequest,
+        wait_limit: Duration,
+    ) -> Result<ControlResponse, TransportError> {
         if self.shared.shutdown.load(Ordering::Relaxed) {
             return Err(TransportError::WorkerStopped);
         }
@@ -290,7 +306,6 @@ impl DeviceClient {
         }
         self.shared.wake.notify();
 
-        let wait_limit = self.control_timeout + Duration::from_secs(2);
         match rx.recv_timeout(wait_limit) {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -308,13 +323,38 @@ impl DeviceClient {
     }
 
     /// Sends `POST power 1` (`resume` or `suspend`).
+    /// Suspending immediately pauses frame streaming and drains any queued frame so a late
+    /// push cannot wake the LCD back up.
     pub fn set_power(&self, resume: bool) -> Result<ControlResponse, TransportError> {
+        if !resume {
+            self.shared.streaming_paused.store(true, Ordering::Relaxed);
+            let _ = self.shared.frame_slot.take();
+        } else {
+            self.shared.streaming_paused.store(false, Ordering::Relaxed);
+        }
         let req = if resume {
             ControlRequest::power_resume(0, now_ms())
         } else {
             ControlRequest::power_suspend(0, now_ms())
         };
         self.send_request(req)
+    }
+
+    /// Best-effort synchronous suspend sequence invoked on Windows shutdown, sleep, or clean exit.
+    /// Stops frame pushing immediately, exits realtime JPEG mode, syncs `displayInSleep`,
+    /// and sends `power: suspend` when `display_in_sleep` is `false`.
+    pub fn suspend_for_shutdown(&self, display_in_sleep: bool) {
+        self.shared.streaming_paused.store(true, Ordering::Relaxed);
+        let _ = self.shared.frame_slot.take();
+        let t = Duration::from_millis(300);
+        let _ = self.send_request_timeout(ControlRequest::realtime_display(0, now_ms(), false), t);
+        let _ = self.send_request_timeout(
+            ControlRequest::display_in_sleep(0, now_ms(), display_in_sleep),
+            t,
+        );
+        if !display_in_sleep {
+            let _ = self.send_request_timeout(ControlRequest::power_suspend(0, now_ms()), t);
+        }
     }
 
     /// Sends `POST realtimeDisplay 1` toggling realtime JPEG mode.
@@ -349,7 +389,11 @@ impl DeviceClient {
     }
 
     /// Submits a JPEG frame into the drop-oldest single-slot buffer (non-blocking).
+    /// Ignored while streaming is paused (`power: suspend` / shutdown).
     pub fn push_jpeg(&self, jpeg: Vec<u8>, seq_sec: u8) {
+        if self.shared.streaming_paused.load(Ordering::Relaxed) {
+            return;
+        }
         self.shared.frame_slot.push(FramePayload {
             jpeg,
             seq_sec,
@@ -537,7 +581,12 @@ fn run_worker<B: DeviceBackend>(backend: B, config: ClientConfig, shared: Arc<Sh
                         }
                     } else {
                         // Drain optional heartbeat ACK quickly without stalling streaming.
-                        match sess.read_payload(Duration::from_millis(120)) {
+                        let hb_drain = if realtime_enabled {
+                            Duration::from_millis(10)
+                        } else {
+                            Duration::from_millis(80)
+                        };
+                        match sess.read_payload(hb_drain) {
                             Ok(_) => {}
                             Err(err) if matches!(err, TransportError::Disconnected(_)) => {
                                 shared.update_status(|s| {
@@ -560,44 +609,18 @@ fn run_worker<B: DeviceBackend>(backend: B, config: ClientConfig, shared: Arc<Sh
         }
 
         // Phase D: Low-priority latest frame slot (drop-oldest).
-        if let Some(frame) = shared.frame_slot.take() {
-            if !realtime_enabled && config.auto_enable_realtime {
-                let req = ControlRequest::realtime_display(next_seq, now_ms(), true);
-                next_seq = next_seq.wrapping_add(1).max(1);
-                match exchange_control(sess.as_mut(), &req, &config) {
-                    Ok(resp) if resp.status_code == 200 => {
-                        want_realtime = true;
-                        realtime_enabled = true;
-                    }
-                    Ok(_) => {}
-                    Err(err) if matches!(err, TransportError::Disconnected(_)) => {
-                        shared.update_status(|s| {
-                            s.state = ConnectionState::Disconnected;
-                            s.realtime_enabled = false;
-                            s.last_error = Some(err.to_string());
-                        });
-                        session = None;
-                        shared.wake.wait_timeout(config.reconnect_interval);
-                        continue;
-                    }
-                    Err(err) => {
-                        shared.update_status(|s| s.last_error = Some(err.to_string()));
-                    }
-                }
-            }
-
-            let t0 = Instant::now();
-            match encode_tlv_packets(&frame.jpeg, frame.seq_sec, frame.media_type) {
-                Ok(packets) => {
-                    let mut write_err = None;
-                    for pkt in &packets {
-                        if let Err(err) = sess.write_payload(pkt, config.write_timeout) {
-                            write_err = Some(err);
-                            break;
+        if !shared.streaming_paused.load(Ordering::Relaxed) {
+            if let Some(frame) = shared.frame_slot.take() {
+                if !realtime_enabled && config.auto_enable_realtime {
+                    let req = ControlRequest::realtime_display(next_seq, now_ms(), true);
+                    next_seq = next_seq.wrapping_add(1).max(1);
+                    match exchange_control(sess.as_mut(), &req, &config) {
+                        Ok(resp) if resp.status_code == 200 => {
+                            want_realtime = true;
+                            realtime_enabled = true;
                         }
-                    }
-                    if let Some(err) = write_err {
-                        if matches!(err, TransportError::Disconnected(_)) {
+                        Ok(_) => {}
+                        Err(err) if matches!(err, TransportError::Disconnected(_)) => {
                             shared.update_status(|s| {
                                 s.state = ConnectionState::Disconnected;
                                 s.realtime_enabled = false;
@@ -607,23 +630,51 @@ fn run_worker<B: DeviceBackend>(backend: B, config: ClientConfig, shared: Arc<Sh
                             shared.wake.wait_timeout(config.reconnect_interval);
                             continue;
                         }
-                        shared.update_status(|s| s.last_error = Some(err.to_string()));
-                    } else {
-                        frames_sent += 1;
-                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                        shared.update_status(|s| {
-                            s.state = ConnectionState::Streaming;
-                            s.realtime_enabled = realtime_enabled;
-                            s.frames_sent = frames_sent;
-                            s.last_frame_ms = elapsed_ms;
-                        });
+                        Err(err) => {
+                            shared.update_status(|s| s.last_error = Some(err.to_string()));
+                        }
                     }
                 }
-                Err(err) => {
-                    shared.update_status(|s| s.last_error = Some(err.to_string()));
+
+                let t0 = Instant::now();
+                match encode_tlv_packets(&frame.jpeg, frame.seq_sec, frame.media_type) {
+                    Ok(packets) => {
+                        let mut write_err = None;
+                        for pkt in &packets {
+                            if let Err(err) = sess.write_payload(pkt, config.write_timeout) {
+                                write_err = Some(err);
+                                break;
+                            }
+                        }
+                        if let Some(err) = write_err {
+                            if matches!(err, TransportError::Disconnected(_)) {
+                                shared.update_status(|s| {
+                                    s.state = ConnectionState::Disconnected;
+                                    s.realtime_enabled = false;
+                                    s.last_error = Some(err.to_string());
+                                });
+                                session = None;
+                                shared.wake.wait_timeout(config.reconnect_interval);
+                                continue;
+                            }
+                            shared.update_status(|s| s.last_error = Some(err.to_string()));
+                        } else {
+                            frames_sent += 1;
+                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            shared.update_status(|s| {
+                                s.state = ConnectionState::Streaming;
+                                s.realtime_enabled = realtime_enabled;
+                                s.frames_sent = frames_sent;
+                                s.last_frame_ms = elapsed_ms;
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        shared.update_status(|s| s.last_error = Some(err.to_string()));
+                    }
                 }
+                continue;
             }
-            continue;
         }
 
         // Phase E: Wait until next heartbeat or incoming control/frame signal.
@@ -663,6 +714,18 @@ fn perform_handshake(
     let hb_req = ControlRequest::heartbeat(*next_seq, now_ms());
     *next_seq += 1;
     let _ = exchange_control(sess, &hb_req, config)?;
+
+    if let Some(en) = config.initial_display_in_sleep {
+        let sleep_req = ControlRequest::display_in_sleep(*next_seq, now_ms(), en);
+        *next_seq += 1;
+        let _ = exchange_control(sess, &sleep_req, config);
+    }
+
+    if let Some(sec) = config.initial_timeout_secs {
+        let tmo_req = ControlRequest::timeout(*next_seq, now_ms(), sec);
+        *next_seq += 1;
+        let _ = exchange_control(sess, &tmo_req, config);
+    }
 
     let mut rt_on = false;
     if restore_realtime {

@@ -3,6 +3,11 @@ name = "aigo-media"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Media decoding, cropping, GIF animation/recording, optional FFmpeg video bridge, Win32 screen capture, and persistent media library."
 
 [dependencies]

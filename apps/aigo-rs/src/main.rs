@@ -41,6 +41,10 @@ struct Args {
     /// Render a single live telemetry preview frame to a JPEG file and exit.
     #[arg(long)]
     export_preview: Option<PathBuf>,
+
+    /// Start hidden in the system tray (used by Windows login autostart).
+    #[arg(long)]
+    minimized: bool,
 }
 
 fn main() {
@@ -76,19 +80,44 @@ fn main() {
     let _guard = match win_platform::SingleInstanceGuard::acquire("Local\\AigoRsSingleInstance") {
         Some(g) => g,
         None => {
-            eprintln!("Another instance of aigo-rs is already running.");
+            win_platform::wake_existing_instance();
             return;
         }
     };
 
     #[cfg(windows)]
-    println!("{}", win_platform::init_platform_summary());
+    {
+        cfg.autostart = win_platform::is_autostart_enabled();
+        println!("{}", win_platform::init_platform_summary());
+    }
 
     let sleep_on_lock = cfg.sleep_on_lock;
+    let minimize_to_tray = cfg.minimize_to_tray;
+    let start_minimized = args.minimized;
     let coord = coordinator::Coordinator::start(cfg, cfg_path);
     #[cfg(windows)]
+    win_platform::register_power_suspend_handler(coord.make_shutdown_suspend_handler());
+    #[cfg(windows)]
     let _session_host = win_platform::PlatformSessionHost::spawn(coord.cmd_tx.clone(), sleep_on_lock);
-    if let Err(err) = launch_desktop_app(coord.shared.clone(), coord.cmd_tx.clone()) {
+    let ui_res = launch_desktop_app(
+        coord.shared.clone(),
+        coord.cmd_tx.clone(),
+        move || {
+            #[cfg(windows)]
+            win_platform::attach_main_window_on_ui_thread(start_minimized, minimize_to_tray);
+        },
+        || {
+            #[cfg(windows)]
+            {
+                win_platform::is_main_window_visible()
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
+        },
+    );
+    if let Err(err) = ui_res {
         eprintln!("Desktop UI error: {err}");
         std::process::exit(1);
     }

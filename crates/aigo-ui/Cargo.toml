@@ -3,6 +3,11 @@ name = "aigo-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Native mirui 0.64 desktop UI (8 routes, live R360 preview, OSD theme editor, .mirx hot-reload, i18n)."
 
 [dependencies]

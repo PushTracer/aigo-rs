@@ -4,7 +4,7 @@
   <p><strong>轻量、原生、低延迟的爱国者冰魄 R360 / Byyeetek 水冷屏控制软件（Rust + mirui）</strong></p>
   <p><em>Lightweight native Rust + <a href="https://github.com/W-Mai/mirui">mirui</a> control center for AIGO / Byyeetek USB AIO LCD displays</em></p>
   <p>
-    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.0.0-00dcff?style=flat-square" /></a>
+    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.0-00dcff?style=flat-square" /></a>
     <img alt="Rust" src="https://img.shields.io/badge/rust-1.85+-orange?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
@@ -23,26 +23,30 @@
 
 原版 AIGO v1.5.6 基于 Electron + Chromium + OpenCV + FFmpeg，为了驱动一块 320×320 水冷屏，整包超过 **500 MB**。**AIGO-RS** 基于开源逆向协议 [byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)，用纯 Rust + **`mirui 0.64`** + **`mirvm 0.64`** 从零实现轻量原生替代方案：
 
-| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.0.0** |
+| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.1.0** |
 | --- | --- | --- |
 | 技术栈 | Electron 25 + Chromium 114 + Vue | **Rust + `mirui 0.64` + `mirvm 0.64`** |
-| 主程序体积 | **500+ MB** | **`~5.1 MB`**（`aigo-rs.exe`） |
-| 推流帧率（320×320） | 23.08 FPS | **23.62 FPS（0 丢帧实测）** |
-| 单帧渲染 + JPEG 编码 | 隐藏浏览器离屏截图 | **`~1.5 ms`**（17 KB Q85） |
+| 主程序体积 | **500+ MB** | **`~5.8 MB`**（`aigo-rs.exe`） |
+| 视频推流帧率（320×320） | 23.08 FPS | **10 / 15 / 20 / 24 / 30 FPS 自选（PTS 实时同步）** |
+| 单帧解码/渲染（1088×1088 MP4） | 隐藏浏览器离屏截图 | **`~9.6 ms` 均值**（原生 Media Foundation + 定点缩放） |
 | 单帧 USB HID 传输 | — | **`~4.5 ms`** |
-| 字体渲染 | 网页渲染 | **`ab_glyph` 平滑 TrueType（Segoe UI + 按需微软雅黑）** |
-| 扩展主题 | 固定模板 | **JSON OSD 编辑器 + `mirvm` `.mirx` 热重载沙箱** |
-| 硬件安全 | — | **硬拦截刷机 PID + 风扇/水泵严格只读** |
+| 桌面界面 | Electron 网页（高内存） | **4K HiDPI 原生 5 标签黑曜石 UI（最小化自动释放 4K 帧缓冲）** |
+| 字体渲染 | 网页渲染 | **`ab_glyph` 平滑 TrueType（Segoe UI + 单份微软雅黑合成粗体）** |
+| 后台节能 | 持续全量轮询 | **`TelemetryMask` 最小化按需采集（纯画面 0 轮询）** |
+| 扩展主题 | 固定模板 | **自由排版 JSON 工作室 + `mirvm` `.mirx` 热重载沙箱** |
+| 硬件安全 | — | **硬拦截刷机 PID + 风扇/水泵严格只读 + 关机/睡眠自动息屏** |
 
 ## 核心特性 / Features
 
-- **4 线程低延迟架构**：UI 主线程（`mirui 0.64` `SoftbufferHost`） / 硬件采集线程 / 无头渲染与编码线程（`App::headless` + `SwRenderer`） / 独立 USB HID I/O 线程（`LatestFrameSlot` 丢旧帧 + 双优先级控制抢占 + 1 Hz 自动心跳 + 500 ms 自动重连）。
-- **只读硬件监控（零驱动安装）**：动态加载 `nvml.dll` 读取 NVIDIA GPU 温度/占用/功耗/频率/显存/风扇%；Win32 读取 CPU/内存/磁盘/网络/RSS；支持**只读**桥接 HWiNFO64 / LibreHardwareMonitor 共享内存补充 CPU 温度与水泵转速。
+- **4 线程低延迟架构**：UI 主线程（`mirui 0.64` `SoftbufferHost` 直出 4K RGBA8888 + 局部直刷） / 按需硬件采集线程 / 无头渲染与编码线程（1 ms 相位锁定调度） / 独立 USB HID I/O 线程（`LatestFrameSlot` 丢旧帧 + 双优先级控制抢占 + 10 ms 实时心跳排空 + 500 ms 自动重连）。
+- **原生零依赖视频与交互式裁剪**：基于 Windows Media Foundation 直接解码并无缝循环 MP4/MOV/MKV/AVI/WMV，支持 **10 / 15 / 20 / 24 / 30 FPS** 自选帧率、PTS 1.0× 实时同步、定点双线性缩放、鼠标拖拽平移与滚轮无级缩放。
+- **只读硬件监控（27 项指标）**：动态加载 `nvml.dll` 读取 NVIDIA GPU 温度/负载/功耗/核心与显存频率/显存/风扇/档位；Win32 读取 CPU 占用/频率/本程序真实 CPU%/内存/磁盘/网络/运行时间；支持**只读**自动桥接 **HWiNFO64 / AIDA64 / MSI Afterburner / LibreHardwareMonitor** 补充 CPU 温度与水泵转速。
+- **后台按需节能与资源诊断**：最小化至托盘后自动释放 4K UI 帧缓冲，并根据当前主题可见组件自动停用不需要的传感器采集；**「系统与诊断 → 诊断与资源占用」** 实时展示本程序 CPU%、系统总 CPU%、渲染负载、内存明细与活跃传感器列表。
+- **关机 / 睡眠自动息屏**：使用顶层隐藏窗口接收 `WM_QUERYENDSESSION` / `WM_ENDSESSION` / `PBT_APMSUSPEND` 并同步执行 `realtimeDisplay(false)` + `displayInSleep` + `power(suspend)`，避免关机或休眠后冷头屏继续循环出厂 Logo 动画。
 - **双轨主题引擎**：
-  - **轨道 A（JSON OSD）**：内置 3 套平滑抗锯齿预设（`cyber` / `minimal` / `clock`），配套可视化选中/移动/层级/撤销重做/保存编辑器。
+  - **轨道 A（自由排版 JSON 工作室）**：内置 3 套预设（`cyber` / `minimal` / `clock`），3 栏精简检查器支持拖拽布局、27 项指标绑定、7 套 TrueType 字体、主题另存/导出/导入与可见目录管理。
   - **轨道 B（`.mirx` 插件）**：接入 `mirvm 0.64`，支持自动发现、字节码校验、文件时间戳热重载与故障隔离回退。
-- **媒体与实时投屏**：图片裁剪/缩放/旋转、GIF 解码与循环播放、纯 Rust GIF 录制、Win32 GDI 区域实时抓屏投屏、可选外部 FFmpeg 视频检测降级。
-- **完整 Windows 体验**：原生内嵌多尺寸应用图标、无黑框 GUI 子系统（带 CLI 自动 `AttachConsole`）、单实例互斥锁、系统托盘图标、开机自启（`HKCU\...\Run`）、锁屏自动息屏 / 解锁与休眠唤醒自动亮屏、简体中文 / 繁體中文 / English 三语支持。
+- **完整 Windows 体验**：原生内嵌多尺寸应用图标、无黑框 GUI 子系统、单实例互斥锁、系统托盘菜单、开机自启（`--minimized`）、锁屏自动息屏/解锁自动亮屏、简体中文 / 繁體中文 / English 三语支持。
 
 ## 兼容设备 / Supported Devices (`VID 0x1D6B`)
 
@@ -97,11 +101,12 @@ cargo build --release -p aigo-rs -p aigo-cli
 .\build.ps1 build --release -p aigo-rs -p aigo-cli
 ```
 
-## 协议文档 / Protocol Reference
+## 协议与 AI 开发文档 / Docs & AI Guide
 
-完整的 USB HID 描述符、`MessageFrame` 转义/校验、`DataFrameTLV` 推流结构与实机核验指令详见：
-- 开源协议仓库：[PushTracer/byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)
-- 仓库内简化规范：[protocol.zh-CN.md](protocol.zh-CN.md)
+- **AI Agent 开发入口**：[AGENTS.md](AGENTS.md)（架构图、安全红线、Crate 地图、构建命令与扩展指南）
+- **深度技术参考**：[docs/AI_DEV_GUIDE.md](docs/AI_DEV_GUIDE.md)（关机息屏、Media Foundation、HiDPI 渲染、`TelemetryMask` 与 Win32 踩坑记录）
+- **开源协议仓库**：[PushTracer/byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)
+- **仓库内简化规范**：[protocol.zh-CN.md](protocol.zh-CN.md)
 
 ## 许可协议 / License
 
