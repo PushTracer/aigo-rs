@@ -1,0 +1,37 @@
+# Changelog
+
+[简体中文](CHANGELOG.md) · **English**
+
+All notable changes to **AIGO-RS** are documented in this file.
+
+## [Unreleased]
+
+### Added
+- **Completed `.mirx` dynamic theme execution sandbox (`mirvm 0.64`)**:
+  - Lazy headless `mirui` + `mirvm 0.64` runtime in `MirxThemeManager` (`100,000` fuel budget, freed when switching back to Track A JSON).
+  - Strictly read-only `"aigo"` `NativeApi` (`version = 1`) exposing 13 live hardware telemetry getters (zero fan/pump/HID write APIs).
+  - Automatic reactive binding for `Telemetry` / `AigoTelemetry` models updated every frame via `VmRuntime::set_model_field`.
+  - Smooth anti-aliased `ab_glyph` TrueType text overlay over `mirui` flex layouts (`NodeOpacity(0)` suppresses the embedded bitmap font without ghosting).
+  - Atomic mtime-based in-place hot-reload (`app.reload_module`) with fault-contained fallback on corrupt packages or VM traps.
+  - Built-in runnable sample `themes/mirx/aigo_vm_telemetry.mirx` (~2.3 KB), UI load/hot-reload/unload controls, and CLI `--theme *.mirx` support.
+- **Bilingual Chinese-first documentation**: Updated `README.md` / `README.en.md`, `AGENTS.md`, `docs/AI_DEV_GUIDE.md` / `docs/AI_DEV_GUIDE.en.md`, `protocol.zh-CN.md` / `protocol.en.md`, `CHANGELOG.md` / `CHANGELOG.en.md`, and `themes/mirx_telemetry/README.md`.
+
+## [1.1.0] - 2026-12-26
+
+### Added
+- **Zero-dependency native looping video & selectable FPS (`10 / 15 / 20 / 24 / 30`)**: Windows Media Foundation playback for MP4/MOV/MKV/AVI/WMV with 1.0× real-time PTS sync, fixed-point bilinear scaling, drag-to-pan, wheel zoom, and 1 ms phase-locked pacing.
+- **Redesigned 4K HiDPI 5-tab obsidian UI**: Direct physical-pixel `RGBA8888`, partial-blit preview fast path, tray backing buffer release, and 3-tab Theme Studio (27 metrics, 7 TrueType fonts, save-as / import / export, visible folder).
+- **Minimized on-demand polling (`TelemetryMask`) & CPU diagnostics**: Polls only sensors needed by visible theme widgets while minimized (0 polls when OSD disabled); added Win32 `GetProcessTimes` process CPU% and dual-card resource diagnostics.
+- **4-source read-only sensor bridge**: HWiNFO64, AIDA64, MSI Afterburner, and LibreHardwareMonitor.
+- **AI dev docs & hardened `build.ps1`**: Added `AGENTS.md` and `docs/AI_DEV_GUIDE.md`; `build.ps1` auto-filters conflicting `LLVM-MinGW` entries from `PATH`.
+
+### Fixed
+- **Shutdown / sleep / exit factory logo loop**: Replaced `HWND_MESSAGE` with a hidden top-level window to receive `WM_QUERYENDSESSION` / `WM_ENDSESSION` / `PBT_APMSUSPEND`, synced `displayInSleep` & `timeout` on handshake, gated late frames with `streaming_paused`, and ran synchronous `realtimeDisplay(false)` → `displayInSleep` → `power(suspend)`.
+- **H.264 macroblock stride skew**: Refreshed format on Frame 0 and `0x0010 | 0x0020` flags and locked visible aperture.
+- **1 Hz streaming hitch**: Reduced realtime heartbeat ACK drain from `120 ms` to `10 ms`.
+
+## [1.0.0] - 2026-12-25
+
+### Added
+- Initial pure-Rust workspace (`aigo-proto`, `aigo-transport`, `aigo-telemetry`, `aigo-media`, `aigo-render`, `aigo-ui`, `aigo-cli`, `aigo-rs`) with bootloader hard block (`0x33C3:0x6677`), read-only telemetry, COFF `.rsrc` icon, tray/autostart/lock-screen integration, and CI workflow.
+- Verified on AIGO Bingpo R360: `~5.1 MB` binary, `23.62 FPS` / 0 drops, `~1.5 ms` render + JPEG, `~4.5 ms` HID tx.

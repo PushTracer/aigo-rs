@@ -56,6 +56,7 @@ pub enum UiCommand {
     OpenThemesFolder,
     LoadMirx(PathBuf),
     ReloadMirx,
+    UnloadMirx,
     StartCapture(CaptureRegion),
     StopCapture,
     PickImageOrGif,

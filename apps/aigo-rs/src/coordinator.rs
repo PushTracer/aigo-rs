@@ -106,7 +106,11 @@ impl Coordinator {
                 engine.set_rotation_override(initial_rot);
                 engine.set_video_fps(config.video_fps);
                 let mut library = MediaLibrary::load_or_create(config.media_dir.clone()).ok();
-                let mut last_mirx_scan = Instant::now() - Duration::from_secs(10);
+                let initial_mirx = engine.mirx_manager().discover_themes();
+                if let Ok(mut st) = t_shared.lock() {
+                    st.mirx_themes = initial_mirx;
+                }
+                let mut last_mirx_scan = Instant::now();
                 let mut last_tel_ts = 0u64;
                 let mut last_dev_frames = 0u64;
                 let mut last_dev_state = aigo_transport::ConnectionState::Disconnected;
@@ -586,17 +590,62 @@ fn handle_command(
             }
         }
         UiCommand::LoadMirx(path) => {
-            log_msg = Some(match engine.load_mirx_theme(path.clone()) {
-                Ok(()) => format!("Loaded .mirx: {}", path.display()),
-                Err(e) => format!("MIRX rejected: {e}"),
-            });
+            match engine.load_mirx_theme(path.clone()) {
+                Ok(()) => {
+                    let fname = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if let Ok(mut st) = shared.lock() {
+                        st.mirx_active_name = Some(fname.clone());
+                        st.mirx_error = None;
+                        st.last_save_notice = Some(format!("已运行 .mirx：{fname}"));
+                        st.push_log(format!("Loaded .mirx: {}", path.display()));
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.mirx_error = Some(e.clone());
+                        st.last_save_notice = Some(format!(".mirx 加载失败：{e}"));
+                        st.push_log(format!("MIRX rejected: {e}"));
+                    }
+                }
+            }
         }
         UiCommand::ReloadMirx => {
-            log_msg = Some(match engine.mirx_manager_mut().poll_hot_reload() {
-                Ok(true) => "Hot-reloaded active .mirx theme".to_string(),
-                Ok(false) => "No active .mirx change detected".to_string(),
-                Err(e) => format!("Hot-reload failed: {e}"),
-            });
+            let discovered = engine.mirx_manager().discover_themes();
+            let res = engine.mirx_manager_mut().poll_hot_reload();
+            if let Ok(mut st) = shared.lock() {
+                st.mirx_themes = discovered;
+                st.mirx_active_name = engine
+                    .mirx_manager()
+                    .active()
+                    .map(|a| a.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                st.mirx_error = engine.mirx_manager().last_error().map(str::to_string);
+                match res {
+                    Ok(true) => {
+                        st.last_save_notice = Some("已热重载 .mirx 模块".to_string());
+                        st.push_log("Hot-reloaded active .mirx theme");
+                    }
+                    Ok(false) => {
+                        st.last_save_notice = Some("已刷新 .mirx 列表（无变更）".to_string());
+                        st.push_log("Refreshed .mirx list (no active change)");
+                    }
+                    Err(e) => {
+                        st.last_save_notice = Some(format!("热重载失败：{e}"));
+                        st.push_log(format!("Hot-reload failed: {e}"));
+                    }
+                }
+            }
+        }
+        UiCommand::UnloadMirx => {
+            engine.unload_mirx();
+            if let Ok(mut st) = shared.lock() {
+                st.mirx_active_name = None;
+                st.mirx_error = None;
+                st.last_save_notice = Some("已切换回 JSON 主题".to_string());
+                st.push_log("Unloaded .mirx theme (switched back to Track A JSON)");
+            }
         }
         UiCommand::PickImageOrGif => {
             let tx = cmd_tx.clone();

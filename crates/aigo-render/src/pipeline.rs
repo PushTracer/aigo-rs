@@ -181,6 +181,10 @@ impl RenderEngine {
         Ok(())
     }
 
+    pub fn unload_mirx(&mut self) {
+        self.mirx.unload();
+    }
+
     pub fn start_screen_capture(&mut self, region: CaptureRegion) -> Result<(), String> {
         let cap = ScreenCapturer::new(region)?;
         self.static_bg_rgb = None;
@@ -235,6 +239,9 @@ impl RenderEngine {
         #[cfg(windows)]
         if self.video_bg.is_some() {
             return self.video_fps.clamp(5, 30);
+        }
+        if self.mirx.active().is_some() {
+            return 10;
         }
         self.active_theme.target_fps.clamp(1, 30)
     }
@@ -293,9 +300,25 @@ impl RenderEngine {
             .as_deref()
             .or(self.static_bg_rgb.as_deref());
 
-        let rgb = self
-            .surface
-            .render_theme(&self.active_theme, snap, history, unit, bg_ref);
+        let rgb = if self.mirx.active().is_some() {
+            match self.mirx.render_frame(
+                self.active_theme.width,
+                self.active_theme.height,
+                snap,
+                unit,
+                bg_ref,
+            ) {
+                Ok(mirx_rgb) => mirx_rgb,
+                Err(err) => {
+                    fallback_notice = Some(err);
+                    self.surface
+                        .render_theme(&self.active_theme, snap, history, unit, bg_ref)
+                }
+            }
+        } else {
+            self.surface
+                .render_theme(&self.active_theme, snap, history, unit, bg_ref)
+        };
 
         let rotation = self.rotation_override.unwrap_or(self.active_theme.rotation);
         let streaming = self.is_playing_video() || self.is_capturing();

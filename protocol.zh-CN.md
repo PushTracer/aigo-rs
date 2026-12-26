@@ -1,6 +1,6 @@
 # Byyeetek / AIGO USB LCD 通信协议规范（简体中文）
 
-[English](protocol.en.md) · **简体中文**
+**简体中文** · [English](protocol.en.md)
 
 本文档详细描述 **Byyeetek / AIGO（爱国者）** 一体式水冷冷头屏与机箱副屏的 USB HID 通信协议。文中全部描述符、成帧规则、控制指令及实时推流数据格式均已在 **爱国者冰魄 R360**（`VID 0x1D6B / PID 0x011D`，固件 `V1.2.7`，App `V1.0.1`）上实机验证。
 

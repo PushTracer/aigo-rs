@@ -123,21 +123,28 @@ fn main() {
     }
 }
 
-fn resolve_theme(spec: &str) -> Result<ThemeManifest, String> {
+fn resolve_theme(spec: &str) -> Result<(ThemeManifest, Option<PathBuf>), String> {
     if spec == "capture" {
         let mut t = preset_cyber_telemetry();
         t.target_fps = 24;
-        return Ok(t);
+        return Ok((t, None));
     }
     if let Some(p) = find_preset(spec) {
-        return Ok(p);
+        return Ok((p, None));
     }
     let path = PathBuf::from(spec);
     if path.is_file() {
-        return ThemeManifest::load_from_json_file(&path);
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mirx"))
+        {
+            return Ok((preset_cyber_telemetry(), Some(path)));
+        }
+        return ThemeManifest::load_from_json_file(&path).map(|t| (t, None));
     }
     Err(format!(
-        "unknown theme '{spec}' (use cyber, minimal, clock, capture, or path to JSON)"
+        "unknown theme '{spec}' (use cyber, minimal, clock, capture, or path to JSON/.mirx)"
     ))
 }
 
@@ -146,7 +153,7 @@ fn run_export_preview(
     rotate: Option<u16>,
     output: PathBuf,
 ) -> Result<(), String> {
-    let theme = resolve_theme(theme_spec)?;
+    let (theme, mirx_path) = resolve_theme(theme_spec)?;
     let mut collector = TelemetryCollector::new();
     // Take two samples ~300ms apart so CPU usage delta is real and populated.
     let s1 = collector.sample();
@@ -156,6 +163,9 @@ fn run_export_preview(
 
     let mut engine = RenderEngine::new(theme, vec![PathBuf::from("themes/mirx")]);
     engine.set_rotation_override(rotate);
+    if let Some(mp) = mirx_path {
+        engine.load_mirx_theme(mp)?;
+    }
     if theme_spec == "capture" {
         engine.start_screen_capture(CaptureRegion {
             x: 0,
@@ -203,7 +213,7 @@ fn run_headless_demo(
     rotate: Option<u16>,
     secs: u64,
 ) -> Result<(), String> {
-    let theme = resolve_theme(theme_spec)?;
+    let (theme, mirx_path) = resolve_theme(theme_spec)?;
     let telemetry = TelemetryWorker::spawn(SampleRate::High);
     let spec = telemetry.spec();
     println!(
@@ -230,6 +240,9 @@ fn run_headless_demo(
 
     let mut engine = RenderEngine::new(theme, vec![PathBuf::from("themes/mirx")]);
     engine.set_rotation_override(rotate);
+    if let Some(mp) = mirx_path {
+        engine.load_mirx_theme(mp)?;
+    }
     if theme_spec == "capture" {
         engine.start_screen_capture(CaptureRegion {
             x: 0,

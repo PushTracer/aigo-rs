@@ -1304,23 +1304,51 @@ impl DesktopPainter {
         self.btn(rx + 244, ry + 98, 92, 36, "导出 JSON", BG_CTRL, HitAction::Send(UiCommand::ExportThemeDialog));
         self.btn(rx + 344, ry + 98, 92, 36, "导入 JSON", BG_CTRL, HitAction::Send(UiCommand::ImportThemeDialog));
 
-        self.text(&format!("已保存主题（{}）", st.saved_themes.len()), rx + 22, ry + 154, 240, 20, 13.0, TEXT_SEC, true, false);
+        self.text(&format!("已保存主题（{}）", st.saved_themes.len()), rx + 22, ry + 150, 240, 20, 13.0, TEXT_SEC, true, false);
         if st.saved_themes.is_empty() {
-            self.text("暂无已保存主题，点击“另存新主题”即可生成 JSON 文件。", rx + 22, ry + 196, (rw - 44) as u32, 24, 12.5, TEXT_MUTED, false, true);
+            self.text("暂无已保存主题，点击“另存新主题”即可生成 JSON 文件。", rx + 22, ry + 190, (rw - 44) as u32, 24, 12.2, TEXT_MUTED, false, true);
         } else {
-            for (i, (label, path)) in st.saved_themes.iter().take(7).enumerate() {
-                let iy = ry + 184 + i as i32 * 38;
-                let active = st.editor.theme().id == *label;
-                let hov = self.is_hovered(rx + 22, iy, rw - 102, 32);
-                self.fill_rr(rx + 22, iy, rw - 102, 32, 8.0, if active { ACCENT_DARK } else if hov { BG_CTRL_HOVER } else { BG_CARD_ALT });
-                self.text(&format!("{label}.json"), rx + 34, iy, (rw - 126) as u32, 32, 13.0, if active { ACCENT } else { TEXT_PRI }, active, false);
-                self.zones.push(HitZone { x: rx + 22, y: iy, w: rw - 102, h: 32, action: HitAction::Send(UiCommand::LoadSavedTheme(path.clone())), hoverable: true });
-                self.btn(rx + rw - 72, iy, 50, 32, "删", [82, 34, 42], HitAction::Send(UiCommand::DeleteSavedTheme(path.clone())));
+            for (i, (label, path)) in st.saved_themes.iter().take(4).enumerate() {
+                let iy = ry + 178 + i as i32 * 36;
+                let active = st.mirx_active_name.is_none() && st.editor.theme().id == *label;
+                let hov = self.is_hovered(rx + 22, iy, rw - 102, 30);
+                self.fill_rr(rx + 22, iy, rw - 102, 30, 8.0, if active { ACCENT_DARK } else if hov { BG_CTRL_HOVER } else { BG_CARD_ALT });
+                self.text(&format!("{label}.json"), rx + 34, iy, (rw - 126) as u32, 30, 12.5, if active { ACCENT } else { TEXT_PRI }, active, false);
+                self.zones.push(HitZone { x: rx + 22, y: iy, w: rw - 102, h: 30, action: HitAction::Send(UiCommand::LoadSavedTheme(path.clone())), hoverable: true });
+                self.btn(rx + rw - 72, iy, 50, 30, "删", [82, 34, 42], HitAction::Send(UiCommand::DeleteSavedTheme(path.clone())));
             }
         }
 
-        let mirx_lbl = format!("热重载 .mirx 动态模块（已发现 {} 个）", st.mirx_themes.len());
-        self.btn(rx + 22, ry + 474, rw - 44, 38, &mirx_lbl, [62, 48, 112], HitAction::Send(UiCommand::ReloadMirx));
+        // Track B: Dynamic .mirx VM Modules
+        self.fill_rect(rx + 22, ry + 332, rw - 44, 1, BORDER_CARD);
+        self.text(&format!("动态模块 (.mirx · {})", st.mirx_themes.len()), rx + 22, ry + 344, 240, 22, 13.0, VIOLET, true, false);
+        if st.mirx_active_name.is_some() {
+            self.btn(rx + rw - 160, ry + 341, 62, 26, "退出", [82, 34, 42], HitAction::Send(UiCommand::UnloadMirx));
+        }
+        self.btn(rx + rw - 92, ry + 341, 70, 26, "热重载", [62, 48, 112], HitAction::Send(UiCommand::ReloadMirx));
+
+        if st.mirx_themes.is_empty() {
+            self.text("未发现 .mirx 模块（可放入 themes/mirx/ 目录自动识别）", rx + 22, ry + 388, (rw - 44) as u32, 24, 11.8, TEXT_MUTED, false, true);
+        } else {
+            for (i, entry) in st.mirx_themes.iter().take(3).enumerate() {
+                let my = ry + 378 + i as i32 * 38;
+                let fname = format!("{}.mirx", entry.name);
+                let active = st.mirx_active_name.as_deref() == Some(fname.as_str());
+                let hov = self.is_hovered(rx + 22, my, rw - 44, 32);
+                self.fill_rr(rx + 22, my, rw - 44, 32, 8.0, if active { [48, 38, 92] } else if hov { BG_CTRL_HOVER } else { BG_CARD_ALT });
+                if active {
+                    self.stroke_rr(rx + 22, my, rw - 44, 32, 8.0, VIOLET, 1.0);
+                }
+                self.text(&fname, rx + 34, my, (rw - 160) as u32, 32, 12.6, if active { VIOLET } else { TEXT_PRI }, active, false);
+                let badge = if active { "运行中" } else { "点击加载" };
+                self.text(badge, rx + rw - 112, my, 80, 32, 11.2, if active { GREEN } else { TEXT_MUTED }, active, true);
+                self.zones.push(HitZone { x: rx + 22, y: my, w: rw - 44, h: 32, action: HitAction::Send(UiCommand::LoadMirx(entry.path.clone())), hoverable: true });
+            }
+        }
+        if let Some(ref err) = st.mirx_error {
+            let short_err = shorten_path_tail(err, 48);
+            self.text(&short_err, rx + 22, ry + 500, (rw - 44) as u32, 20, 11.2, CORAL, false, false);
+        }
     }
 
     // ─── Tab 4: 硬件监控 (Grouped Live Data w/ Mini Bars | Specs) ────────────
