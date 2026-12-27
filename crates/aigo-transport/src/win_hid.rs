@@ -7,13 +7,14 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use aigo_proto::{
-    is_forbidden_bootloader, to_windows_hid_report, AIGO_VID, HID_PAYLOAD_LEN,
+    find_device, is_forbidden_bootloader, to_windows_hid_report, HID_PAYLOAD_LEN,
     HID_WINDOWS_REPORT_LEN,
 };
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SP_DEVINFO_DATA,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
     SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
@@ -34,7 +35,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 use crate::error::TransportError;
 use crate::traits::{DeviceBackend, DeviceSession, HidDeviceInfo};
@@ -60,6 +61,17 @@ impl Drop for EventHandle {
                 CloseHandle(self.0);
             }
         }
+    }
+}
+
+// CancelIoEx only requests cancellation. Even ERROR_NOT_FOUND can mean that
+// the operation completed concurrently. Keep the report, event and OVERLAPPED
+// alive until the kernel has finished with this specific request.
+fn cancel_and_drain(handle: HANDLE, operation: &OVERLAPPED) {
+    let mut transferred = 0;
+    unsafe {
+        CancelIoEx(handle, operation);
+        GetOverlappedResult(handle, operation, &mut transferred, 1);
     }
 }
 
@@ -127,17 +139,13 @@ impl DeviceSession for WinHidSession {
                     }
                 }
                 WAIT_TIMEOUT => {
-                    unsafe {
-                        CancelIo(self.handle);
-                    }
+                    cancel_and_drain(self.handle, &overlapped);
                     return Err(TransportError::Timeout(format!(
                         "WriteFile timed out after {timeout_ms} ms"
                     )));
                 }
                 other => {
-                    unsafe {
-                        CancelIo(self.handle);
-                    }
+                    cancel_and_drain(self.handle, &overlapped);
                     return Err(TransportError::Io(format!(
                         "WriteFile WaitForSingleObject returned 0x{other:X}"
                     )));
@@ -193,15 +201,11 @@ impl DeviceSession for WinHidSession {
                     }
                 }
                 WAIT_TIMEOUT => {
-                    unsafe {
-                        CancelIo(self.handle);
-                    }
+                    cancel_and_drain(self.handle, &overlapped);
                     return Ok(None);
                 }
                 other => {
-                    unsafe {
-                        CancelIo(self.handle);
-                    }
+                    cancel_and_drain(self.handle, &overlapped);
                     return Err(TransportError::Io(format!(
                         "ReadFile WaitForSingleObject returned 0x{other:X}"
                     )));
@@ -209,11 +213,13 @@ impl DeviceSession for WinHidSession {
             }
         }
 
-        let mut payload = [0u8; HID_PAYLOAD_LEN];
-        let valid_bytes = (read as usize).saturating_sub(1).min(HID_PAYLOAD_LEN);
-        if valid_bytes > 0 {
-            payload[..valid_bytes].copy_from_slice(&buf[1..1 + valid_bytes]);
+        if read as usize != HID_WINDOWS_REPORT_LEN || buf[0] != 0 {
+            return Err(TransportError::Io(format!(
+                "invalid HID input report: length={read}, id={}", buf[0]
+            )));
         }
+        let mut payload = [0u8; HID_PAYLOAD_LEN];
+        payload.copy_from_slice(&buf[1..]);
         Ok(Some(payload))
     }
 }
@@ -233,13 +239,13 @@ impl DeviceBackend for WinHidBackend {
                 "Refusing to open bootloader device VID 0x33C3 / PID 0x6677.".to_string(),
             ));
         }
-        if vid != AIGO_VID {
+        if find_device(vid, pid).is_none() {
             return Err(TransportError::SafetyBlocked(format!(
-                "Refusing to open unexpected VID 0x{vid:04X} (expected 0x{AIGO_VID:04X})."
+                "Unknown device {vid:04X}:{pid:04X}"
             )));
         }
 
-        let devices = enumerate_aigo_entries()?;
+        let devices = enumerate_aigo_entries(Some((vid, pid)))?;
         let matching: Vec<EnumeratedEntry> = devices
             .into_iter()
             .filter(|e| e.info.vid == vid && e.info.pid == pid)
@@ -297,10 +303,11 @@ impl DeviceBackend for WinHidBackend {
             return Err(classify_win32_error("CreateFileW", err));
         }
 
-        Ok(Box::new(WinHidSession {
-            handle,
-            info: target.info,
-        }))
+        let session = WinHidSession { handle, info: target.info };
+        if query_identity(handle) != Some((vid, pid)) {
+            return Err(TransportError::SafetyBlocked("HID identity changed during open".into()));
+        }
+        Ok(Box::new(session))
     }
 }
 
@@ -313,13 +320,49 @@ struct EnumeratedEntry {
 /// Enumerates all present `VID 0x1D6B` HID interfaces using read-only metadata access.
 /// Never opens or returns the forbidden bootloader (`0x33C3:0x6677`).
 pub fn enumerate_aigo_devices() -> Result<Vec<HidDeviceInfo>, TransportError> {
-    Ok(enumerate_aigo_entries()?
+    Ok(enumerate_aigo_entries(None)?
         .into_iter()
         .map(|e| e.info)
         .collect())
 }
 
-fn enumerate_aigo_entries() -> Result<Vec<EnumeratedEntry>, TransportError> {
+// SetupAPI supplies the PnP instance ID without opening a device handle.
+fn allowed_identity(instance: &str, target: Option<(u16, u16)>) -> Option<(u16, u16)> {
+    let mut parts = instance.split('\\');
+    if !parts.next()?.eq_ignore_ascii_case("HID") {
+        return None;
+    }
+    let hardware = parts.next()?.to_ascii_uppercase();
+    if parts.next()?.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    let mut fields = hardware.split('&');
+    let parse = |field: &str, prefix: &str| {
+        let hex = field.strip_prefix(prefix)?;
+        if hex.len() != 4 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(hex, 16).ok()
+    };
+    let vid = parse(fields.next()?, "VID_")?;
+    let pid = parse(fields.next()?, "PID_")?;
+    if fields.any(|s| s.starts_with("VID_") || s.starts_with("PID_"))
+        || is_forbidden_bootloader(vid, pid)
+        || target.is_some_and(|id| id != (vid, pid))
+    {
+        return None;
+    }
+    find_device(vid, pid).map(|_| (vid, pid))
+}
+
+fn query_identity(handle: HANDLE) -> Option<(u16, u16)> {
+    let mut attrs: HIDD_ATTRIBUTES = unsafe { zeroed() };
+    attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
+    (unsafe { HidD_GetAttributes(handle, &mut attrs) } != 0)
+        .then_some((attrs.VendorID, attrs.ProductID))
+}
+
+fn enumerate_aigo_entries(target: Option<(u16, u16)>) -> Result<Vec<EnumeratedEntry>, TransportError> {
     let mut hid_guid: GUID = unsafe { zeroed() };
     unsafe {
         HidD_GetHidGuid(&mut hid_guid);
@@ -372,34 +415,39 @@ fn enumerate_aigo_entries() -> Result<Vec<EnumeratedEntry>, TransportError> {
             continue;
         }
 
-        let mut detail_buf = vec![0u8; required_size as usize];
-        let detail_ptr = detail_buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
-        unsafe {
-            #[cfg(target_pointer_width = "64")]
-            {
-                (*detail_ptr).cbSize = 8;
-            }
-            #[cfg(not(target_pointer_width = "64"))]
-            {
-                (*detail_ptr).cbSize = 6;
-            }
-        }
-
+        // Use aligned storage and bound the UTF-16 path to the returned buffer.
+        let mut detail_buf = vec![0u32; (required_size as usize).div_ceil(4)];
+        let detail_ptr = detail_buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        let mut node: SP_DEVINFO_DATA = unsafe { zeroed() };
+        node.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
         let ok = unsafe {
+            (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             SetupDiGetDeviceInterfaceDetailW(
-                dev_info,
-                &iface_data,
-                detail_ptr,
-                required_size,
-                null_mut(),
-                null_mut(),
+                dev_info, &iface_data, detail_ptr, required_size, null_mut(), &mut node,
             )
         };
         if ok == 0 {
             continue;
         }
 
-        let path_wide = unsafe { read_wide_cstring(&(*detail_ptr).DevicePath as *const u16) };
+        let mut instance = [0u16; 256];
+        if unsafe {
+            SetupDiGetDeviceInstanceIdW(
+                dev_info, &node, instance.as_mut_ptr(), instance.len() as u32, null_mut(),
+            )
+        } == 0 {
+            continue;
+        }
+        let Some(identity) = allowed_identity(&wide_to_string(&instance), target) else {
+            continue;
+        };
+        let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        let units = (required_size as usize).saturating_sub(offset) / 2;
+        let raw_path = unsafe {
+            std::slice::from_raw_parts(detail_buf.as_ptr().cast::<u8>().add(offset).cast::<u16>(), units)
+        };
+        let Some(end) = raw_path.iter().position(|&c| c == 0) else { continue };
+        let path_wide = raw_path[..=end].to_vec();
         let path = wide_to_string(&path_wide);
 
         // Open with desired_access = 0 for metadata-only query (safe even while AIGO.exe runs).
@@ -418,14 +466,7 @@ fn enumerate_aigo_entries() -> Result<Vec<EnumeratedEntry>, TransportError> {
             continue;
         }
 
-        let mut attrs: HIDD_ATTRIBUTES = unsafe { zeroed() };
-        attrs.Size = size_of::<HIDD_ATTRIBUTES>() as u32;
-        let has_attrs = unsafe { HidD_GetAttributes(handle, &mut attrs) != 0 };
-
-        if has_attrs
-            && attrs.VendorID == AIGO_VID
-            && !is_forbidden_bootloader(attrs.VendorID, attrs.ProductID)
-        {
+        if query_identity(handle) == Some(identity) {
             let manufacturer = query_hid_string(handle, HidD_GetManufacturerString);
             let product = query_hid_string(handle, HidD_GetProductString);
             let serial = query_hid_string(handle, HidD_GetSerialNumberString);
@@ -448,8 +489,8 @@ fn enumerate_aigo_entries() -> Result<Vec<EnumeratedEntry>, TransportError> {
             results.push(EnumeratedEntry {
                 info: HidDeviceInfo {
                     path,
-                    vid: attrs.VendorID,
-                    pid: attrs.ProductID,
+                    vid: identity.0,
+                    pid: identity.1,
                     manufacturer,
                     product,
                     serial,
@@ -551,22 +592,72 @@ fn query_hid_string(
     )
 }
 
-unsafe fn read_wide_cstring(ptr: *const u16) -> Vec<u16> {
-    let mut len = 0usize;
-    while *ptr.add(len) != 0 {
-        len += 1;
-    }
-    let mut out = Vec::with_capacity(len + 1);
-    for i in 0..len {
-        out.push(*ptr.add(i));
-    }
-    out.push(0);
-    out
-}
-
 fn wide_to_string(wide: &[u16]) -> String {
     let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
     OsString::from_wide(&wide[..len])
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_and_drain_pending_windows_io_without_hid() {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NOTIFY_CHANGE_FILE_NAME,
+        };
+
+        // A private empty directory provides cancellable overlapped I/O without a USB device.
+        let path = std::env::temp_dir().join(format!("aigo-io-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+            .open(&path)
+            .unwrap();
+        let handle = dir.as_raw_handle();
+        for _ in 0..8 {
+            let event = EventHandle::new_manual_reset().unwrap();
+            let mut op: OVERLAPPED = unsafe { zeroed() };
+            op.hEvent = event.0;
+            let mut data = [0u32; 64];
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    handle, data.as_mut_ptr().cast(), std::mem::size_of_val(&data) as u32,
+                    0, FILE_NOTIFY_CHANGE_FILE_NAME, null_mut(), &mut op, None,
+                )
+            };
+            assert_ne!(ok, 0);
+            cancel_and_drain(handle, &op);
+            assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_OBJECT_0);
+        }
+        drop(dir);
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn filter_before_opening_even_metadata_handles() {
+        let target = (aigo_proto::AIGO_VID, aigo_proto::R360_PID);
+        let mut opens = 0;
+        for instance in [
+            r"HID\VID_33C3&PID_6677\1",
+            r"hid\vid_33c3&pid_6677&mi_00\2",
+            r"HID\VID_1D6B&PID_FFFF\3",
+            r"HID\VID_1D6B&PID_011D0\4",
+            r"HID\VID_1D6B&PID_011D&PID_6677\5",
+            r"HID\VID_1D6B&PID_0103\6",
+            r"HID\VID_1D6B&PID_011D",
+            "",
+        ] {
+            if allowed_identity(instance, Some(target)).is_some() {
+                opens += 1;
+            }
+        }
+        assert_eq!(opens, 0);
+        assert_eq!(allowed_identity(r"HID\VID_33C3&PID_6677\1", None), None);
+        assert_eq!(allowed_identity(r"hid\vid_1d6b&pid_011d&mi_00&Col01\7", None), Some(target));
+    }
 }

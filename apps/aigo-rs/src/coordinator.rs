@@ -325,7 +325,7 @@ impl Coordinator {
             if let Some(ref d) = dev {
                 let keep_on = shared
                     .lock()
-                    .map(|s| s.config.display_in_sleep)
+                    .map(|s| s.config.display_in_sleep && display_allowed(s.user_power_on))
                     .unwrap_or(false);
                 d.suspend_for_shutdown(keep_on);
             }
@@ -341,7 +341,7 @@ impl Coordinator {
             let keep_on = self
                 .shared
                 .lock()
-                .map(|s| s.config.display_in_sleep)
+                .map(|s| s.config.display_in_sleep && display_allowed(s.user_power_on))
                 .unwrap_or(false);
             d.suspend_for_shutdown(keep_on);
         }
@@ -358,6 +358,10 @@ impl Drop for Coordinator {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn display_allowed(user_on: bool) -> bool {
+    user_on && !crate::win_platform::locked_for_sleep()
 }
 
 fn handle_command(
@@ -398,9 +402,20 @@ fn handle_command(
                 log_msg = Some(format!("timeout={sec}: {:?}", dev.set_timeout(sec).map(|r| r.status_code)));
             }
         }
-        UiCommand::SetPower(resume) => {
+        UiCommand::SetPower(_) | UiCommand::SyncSessionPower => {
+            let user_on = {
+                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if let UiCommand::SetPower(on) = cmd {
+                    st.user_power_on = on;
+                }
+                st.user_power_on
+            };
+            // System events can only remove their own reason for keeping the LCD dark.
             if let Some(dev) = device {
-                log_msg = Some(format!("power={resume}: {:?}", dev.set_power(resume).map(|r| r.status_code)));
+                if !crate::win_platform::system_suspended() {
+                    let resume = display_allowed(user_on);
+                    log_msg = Some(format!("power={resume}: {:?}", dev.set_power(resume).map(|r| r.status_code)));
+                }
             }
         }
         UiCommand::SetDisplayInSleep(en) => {

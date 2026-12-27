@@ -30,6 +30,20 @@ mod tests {
     use alloc::vec::Vec;
 
     #[test]
+    fn reject_ambiguous_or_truncated_responses() {
+        for response in [
+            "1 200\r\n\r\n",
+            "2 200\r\nAckNumber=2\r\n\r\n",
+            "1 200\r\nAckNumber=2\r\nAckNumber=3\r\n\r\n",
+            "1 200\r\nAckNumber=2\r\nContentLength=2\r\n\r\nx",
+            "1 200\r\nAckNumber=2\r\nContentLength=0\r\n\r\nx",
+            "1 200\r\nAckNumber=x\r\n\r\n",
+        ] {
+            assert!(ControlResponse::parse(response.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn control_requests_roundtrip() {
         let requests = [
             ControlRequest::conn(1, 1766669999000),

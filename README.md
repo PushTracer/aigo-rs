@@ -4,8 +4,8 @@
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p><strong>轻量、原生、低延迟的爱国者冰魄 R360 / Byyeetek 水冷屏控制软件（Rust + mirui）</strong></p>
   <p>
-    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.0-00dcff?style=flat-square" /></a>
-    <img alt="Rust" src="https://img.shields.io/badge/rust-1.85+-orange?style=flat-square" />
+    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.1-00dcff?style=flat-square" /></a>
+    <img alt="Rust" src="https://img.shields.io/badge/rust-1.88+-orange?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
   </p>
@@ -23,10 +23,10 @@
 
 原版 AIGO v1.5.6 基于 Electron + Chromium + OpenCV + FFmpeg，为了驱动一块 320×320 水冷屏，整包超过 **500 MB**。**AIGO-RS** 基于开源逆向协议 [byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)，用纯 Rust + **`mirui 0.64`** + **`mirvm 0.64`** 从零实现轻量原生替代方案：
 
-| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.1.0** |
+| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.1.1** |
 | --- | --- | --- |
 | 技术栈 | Electron 25 + Chromium 114 + Vue | **Rust + `mirui 0.64` + `mirvm 0.64`** |
-| 主程序体积 | **500+ MB** | **`~5.8 MB`**（`aigo-rs.exe`） |
+| 主程序体积 | **500+ MB** | **`~10.7 MiB`**（`aigo-rs.exe`） |
 | 视频推流帧率（320×320） | 23.08 FPS | **10 / 15 / 20 / 24 / 30 FPS 自选（PTS 实时同步）** |
 | 单帧解码/渲染（1088×1088 MP4） | 隐藏浏览器离屏截图 | **`~9.6 ms` 均值**（原生 Media Foundation + 定点缩放） |
 | 单帧 USB HID 传输 | — | **`~4.5 ms`** |

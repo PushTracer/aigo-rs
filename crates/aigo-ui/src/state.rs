@@ -41,6 +41,7 @@ pub enum UiCommand {
     SetRotate(u16),
     SetTimeout(u32),
     SetPower(bool),
+    SyncSessionPower,
     SetDisplayInSleep(bool),
     SetMode(u8),
     SetRealtime(bool),
@@ -80,6 +81,7 @@ pub enum UiCommand {
 
 /// Shared state snapshot synchronized between background workers and `aigo-ui`.
 pub struct UiSharedState {
+    pub user_power_on: bool,
     pub route: AppRoute,
     pub config: AppConfig,
     pub device_status: DeviceStatusSnapshot,
@@ -118,6 +120,7 @@ impl Default for UiSharedState {
 impl UiSharedState {
     pub fn new(config: AppConfig, spec: SystemSpec) -> Self {
         Self {
+            user_power_on: true,
             route: AppRoute::Overview,
             config,
             device_status: DeviceStatusSnapshot::default(),

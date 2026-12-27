@@ -20,7 +20,7 @@ use aigo_ui::{launch_desktop_app, AppConfig};
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "aigo-rs", about = "Native Rust + mirui control center for AIGO Bingpo R360")]
+#[command(name = "aigo-rs", version, about = "Native Rust + mirui control center for AIGO Bingpo R360")]
 struct Args {
     /// Run headless live telemetry pipeline directly to the physical R360 for N seconds.
     #[arg(long)]

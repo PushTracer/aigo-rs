@@ -94,6 +94,17 @@ mod tests {
     }
 
     #[test]
+    fn imported_theme_id_cannot_redirect_editor_saves() {
+        let mut theme = preset_clean_clock();
+        for id in ["", "../outside", r"..\outside", r"C:\outside", "x:stream", "NUL", "com1.x", "lpt²"] {
+            theme.id = id.into();
+            assert!(ThemeManifest::import_bundle_json(&theme.export_bundle_json().unwrap()).is_err());
+        }
+        theme.id = "时钟 1.0".into();
+        assert!(ThemeManifest::import_bundle_json(&theme.export_bundle_json().unwrap()).is_ok());
+    }
+
+    #[test]
     fn osd_editor_undo_redo_hit_test_and_json_roundtrip() {
         let mut editor = OsdEditorState::new(preset_cyber_telemetry());
         assert_eq!(editor.select_at(40, 80), Some("cpu_arc"));

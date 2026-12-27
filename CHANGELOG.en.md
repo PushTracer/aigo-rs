@@ -6,6 +6,17 @@ All notable changes to **AIGO-RS** are documented in this file.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-27
+
+### Security fixes
+- Windows checks device instance IDs before opening HID handles and skips bootloader, unknown and unidentified interfaces. Cancelled I/O completes before its buffers are released.
+- Control requests check ACK numbers, status and body length. Expired jobs are discarded. Streaming waits for confirmation that realtime mode is enabled.
+- The CLI and transport validate request methods, commands and JSON fields. The raw command no longer accepts `config` because its safe parameter schema is unknown.
+- Bounded reads for all four external sensor mappings. Imported theme IDs cannot contain paths or reserved Windows device names.
+
+### Power and reconnects
+- Preserve manual display-off and lock state across system wake, deduplicate resume notifications and restore timeout and sleep-display preferences after reconnecting.
+
 ### Added
 - **Completed `.mirx` dynamic theme execution sandbox (`mirvm 0.64`)**:
   - Lazy headless `mirui` + `mirvm 0.64` runtime in `MirxThemeManager` (`100,000` fuel budget, freed when switching back to Track A JSON).

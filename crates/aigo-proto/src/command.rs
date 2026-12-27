@@ -128,7 +128,6 @@ impl Command {
                 | Self::Timeout
                 | Self::DisplayInSleep
                 | Self::Mode
-                | Self::Config
         )
     }
 }
@@ -298,6 +297,60 @@ impl ControlRequest {
         }
     }
 
+    /// Rebuild a caller-supplied command from its typed wire schema. An externally
+    /// tagged enum accepts exactly one JSON key, including duplicate-key checks.
+    #[cfg(feature = "serde")]
+    pub fn checked(&self) -> Result<Self, ProtoError> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Field {
+            Value(u32),
+            Degree(u16),
+            Enable(bool),
+            Event(String),
+            Heartbeat(u8),
+        }
+        let invalid = ProtoError::InvalidArgument("invalid method, command or JSON fields");
+        let (seq, date) = (self.seq_number, self.date_ms);
+        if !self.command.is_phase1_safe() {
+            return Err(ProtoError::InvalidArgument("command outside safe allowlist"));
+        }
+        if self.command == Command::Conn {
+            return if self.method == Method::Post && self.content_type.is_none() && self.body.is_empty() {
+                Ok(Self::conn(seq, date))
+            } else {
+                Err(invalid)
+            };
+        }
+        if self.content_type.as_deref() != Some("json") || self.body.len() > HID_PAYLOAD_LEN {
+            return Err(invalid);
+        }
+        let field: Field = serde_json::from_slice(&self.body).map_err(|_| invalid.clone())?;
+        match (self.method, self.command, field) {
+            (Method::State, Command::All, Field::Heartbeat(1)) => Ok(Self::heartbeat(seq, date)),
+            (Method::Post, Command::Power, Field::Event(event)) => match event.as_str() {
+                "resume" => Ok(Self::power_resume(seq, date)),
+                "suspend" => Ok(Self::power_suspend(seq, date)),
+                _ => Err(invalid),
+            },
+            (Method::Post, Command::Brightness, Field::Value(n @ 0..=100)) => {
+                Ok(Self::brightness(seq, date, n as u8))
+            }
+            (Method::Post, Command::Rotate, Field::Degree(n)) => Self::rotate(seq, date, n),
+            (Method::Post, Command::Mode, Field::Value(n @ 0..=255)) => {
+                Ok(Self::mode(seq, date, n as u8))
+            }
+            (Method::Post, Command::Timeout, Field::Value(n)) => Ok(Self::timeout(seq, date, n)),
+            (Method::Post, Command::DisplayInSleep, Field::Enable(on)) => {
+                Ok(Self::display_in_sleep(seq, date, on))
+            }
+            (Method::Post, Command::RealtimeDisplay, Field::Enable(on)) => {
+                Ok(Self::realtime_display(seq, date, on))
+            }
+            _ => Err(invalid),
+        }
+    }
+
     /// Serializes this request into raw unescaped text payload bytes.
     pub fn to_payload_bytes(&self) -> Vec<u8> {
         let mut header = String::with_capacity(96);
@@ -324,7 +377,14 @@ impl ControlRequest {
 
     /// Encodes this request as a framed, zero-padded 1024-byte HID payload.
     pub fn to_hid_payload(&self) -> Result<[u8; HID_PAYLOAD_LEN], ProtoError> {
-        encode_message_report(&self.to_payload_bytes())
+        if !self.command.is_phase1_safe() {
+            return Err(ProtoError::InvalidArgument("command outside safe allowlist"));
+        }
+        #[cfg(feature = "serde")]
+        let request = self.checked()?;
+        #[cfg(not(feature = "serde"))]
+        let request = self;
+        encode_message_report(&request.to_payload_bytes())
     }
 }
 
@@ -359,6 +419,9 @@ impl ControlResponse {
             .parse::<u16>()
             .map_err(|_| ProtoError::InvalidResponse)?;
 
+        if protocol_version != 1 || !(100..=599).contains(&status_code) {
+            return Err(ProtoError::InvalidResponse);
+        }
         let mut ack_number = None;
         let mut content_type = None;
         let mut content_length = None;
@@ -375,19 +438,25 @@ impl ControlResponse {
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("AckNumber") {
-                ack_number = val.parse::<u32>().ok();
+                if ack_number.is_some() {
+                    return Err(ProtoError::InvalidResponse);
+                }
+                ack_number = Some(val.parse::<u32>().map_err(|_| ProtoError::InvalidResponse)?);
             } else if key.eq_ignore_ascii_case("ContentType") {
                 content_type = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("ContentLength") {
-                content_length = val.parse::<usize>().ok();
+                if content_length.is_some() {
+                    return Err(ProtoError::InvalidResponse);
+                }
+                content_length = Some(val.parse::<usize>().map_err(|_| ProtoError::InvalidResponse)?);
             }
             headers.push((key.to_string(), val.to_string()));
         }
 
-        let body = match content_length {
-            Some(len) if len <= raw_body.len() => raw_body[..len].to_vec(),
-            _ => raw_body.to_vec(),
-        };
+        if ack_number.is_none() || content_length.is_some_and(|len| len != raw_body.len()) {
+            return Err(ProtoError::InvalidResponse);
+        }
+        let body = raw_body.to_vec();
 
         Ok(Self {
             protocol_version,

@@ -20,7 +20,7 @@ use image_util::{
 };
 
 #[derive(Parser)]
-#[command(name = "aigo-cli", about = "Diagnostic & control CLI for AIGO Bingpo R360 USB LCD")]
+#[command(name = "aigo-cli", version, about = "Diagnostic & control CLI for AIGO Bingpo R360 USB LCD")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -404,8 +404,9 @@ fn cmd_brightness(pid: u16, level: u8) -> Result<(), String> {
 }
 
 fn cmd_rotate(pid: u16, degree: u16) -> Result<(), String> {
+    let req = ControlRequest::rotate(0, now_ms(), degree).map_err(|e| e.to_string())?;
     let client = connect_client(pid)?;
-    let resp = client.set_rotate(degree).map_err(|e| e.to_string())?;
+    let resp = client.send_request(req).map_err(|e| e.to_string())?;
     println!(
         "[rotate={degree}] status={} ack={:?} body={}",
         resp.status_code,
@@ -467,34 +468,10 @@ fn cmd_mode(pid: u16, mode: u8) -> Result<(), String> {
 }
 
 fn cmd_raw(pid: u16, method_str: &str, cmd_str: &str, json: Option<&str>) -> Result<(), String> {
-    let method = Method::from_str_name(method_str)
-        .ok_or_else(|| format!("Invalid method '{method_str}' (use POST, STATE, or GET)"))?;
-    let cmd = Command::from_str_name(cmd_str)
-        .ok_or_else(|| format!("Unknown command '{cmd_str}'"))?;
-    if !cmd.is_phase1_safe() {
-        return Err(format!(
-            "SAFETY BLOCK: Command '{}' is blocked in Phase 1 (destructive/flashing/fan-write protection).",
-            cmd.as_str()
-        ));
-    }
-
-    let req = match json {
-        Some(body) => {
-            serde_json::from_str::<serde_json::Value>(body)
-                .map_err(|e| format!("Invalid JSON body: {e}"))?;
-            ControlRequest::json(method, cmd, 0, now_ms(), body.as_bytes())
-        }
-        None => ControlRequest {
-            method,
-            command: cmd,
-            seq_number: 0,
-            date_ms: now_ms(),
-            content_type: None,
-            body: Vec::new(),
-        },
-    };
-
+    let req = parse_raw(method_str, cmd_str, json)?;
     let client = connect_client(pid)?;
+    let method = req.method;
+    let cmd = req.command;
     let resp = client.send_request(req).map_err(|e| e.to_string())?;
     println!(
         "[{} {}] status={} ack={:?} body={}",
@@ -505,6 +482,26 @@ fn cmd_raw(pid: u16, method_str: &str, cmd_str: &str, json: Option<&str>) -> Res
         resp.body_str().unwrap_or("<non-utf8>")
     );
     Ok(())
+}
+
+fn parse_raw(method_str: &str, cmd_str: &str, json: Option<&str>) -> Result<ControlRequest, String> {
+    let method = Method::from_str_name(method_str)
+        .ok_or_else(|| format!("Invalid method '{method_str}' (use POST, STATE, or GET)"))?;
+    let cmd = Command::from_str_name(cmd_str)
+        .ok_or_else(|| format!("Unknown command '{cmd_str}'"))?;
+    let req = match json {
+        Some(body) => ControlRequest::json(method, cmd, 0, now_ms(), body.as_bytes()),
+        None => ControlRequest {
+            method,
+            command: cmd,
+            seq_number: 0,
+            date_ms: now_ms(),
+            content_type: None,
+            body: Vec::new(),
+        },
+    };
+
+    req.checked().map_err(|e| format!("SAFETY BLOCK: {e}"))
 }
 
 fn cmd_bench(pid: u16, fps: u32, secs: u64, quality: u8) -> Result<(), String> {
@@ -625,6 +622,9 @@ fn safety_check_pid(pid: u16) -> Result<(), String> {
             "SAFETY BLOCK: Refusing to target firmware bootloader PID 0x6677.".to_string(),
         );
     }
+    if find_device(AIGO_VID, pid).is_none() {
+        return Err(format!("SAFETY BLOCK: unknown PID {pid:04X}"));
+    }
     Ok(())
 }
 
@@ -654,6 +654,39 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_raw_before_connecting() {
+        assert!(parse_raw("POST", "conn", None).is_ok());
+        assert!(parse_raw("STATE", "all", Some(r#"{"heartbeat":1}"#)).is_ok());
+        let req = parse_raw("POST", "mode", Some(r#"{ "value" : 255 }"#)).unwrap();
+        assert_eq!(req.body, br#"{"value":255}"#);
+        for (cmd, json) in [
+            ("mode", "{}"),
+            ("timeout", r#"{"value":0,"value":1}"#),
+            ("timeout", r#"{"value":-1}"#),
+            ("timeout", r#"{"value":4294967296}"#),
+            ("mode", r#"{"value":256}"#),
+            ("brightness", r#"{"value":101}"#),
+            ("rotate", r#"{"degree":91}"#),
+            ("displayInSleep", r#"{"enable":1}"#),
+            ("realtimeDisplay", r#"{"enable":true,"extra":0}"#),
+            ("power", r#"{"event":"other"}"#),
+            ("config", "{}"),
+            ("fanLCDSet", "{}"),
+            ("reboot", "{}"),
+        ] {
+            assert!(parse_raw("POST", cmd, Some(json)).is_err(), "{cmd}");
+        }
+        assert!(parse_raw("GET", "conn", None).is_err());
+        assert!(parse_raw("POST", "mode", None).is_err());
+        assert!(safety_check_pid(0xffff).is_err());
+    }
 }
 
 fn current_sec() -> u8 {

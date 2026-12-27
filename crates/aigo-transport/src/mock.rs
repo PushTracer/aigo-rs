@@ -23,6 +23,7 @@ pub struct MockState {
     pub timeout: u32,
     pub mode: u8,
     pub realtime_enabled: bool,
+    pub powered_on: bool,
     pub display_in_sleep: bool,
     pub received_commands: Vec<String>,
     pub received_frames: Vec<Vec<u8>>,
@@ -40,6 +41,7 @@ impl Default for MockState {
             timeout: 60,
             mode: 0,
             realtime_enabled: false,
+            powered_on: false,
             display_in_sleep: false,
             received_commands: Vec::new(),
             received_frames: Vec::new(),
@@ -173,24 +175,28 @@ impl DeviceSession for MockSession {
                 );
                 format!(
                     "1 200\r\nAckNumber={}\r\nContentType=json\r\nContentLength={}\r\n\r\n{}",
-                    seq + 1,
+                    seq.wrapping_add(1),
                     json.len(),
                     json
                 )
             }
+            "power" => {
+                st.powered_on = body == r#"{"event":"resume"}"#;
+                format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
+            }
             "brightness" => {
                 if let Some(val) = extract_u64(body, "value") {
                     st.brightness = val.min(100) as u8;
-                    format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1)
+                    format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
                 } else {
-                    format!("1 400\r\nAckNumber={}\r\n\r\n", seq + 1)
+                    format!("1 400\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
                 }
             }
             "rotate" => {
                 if let Some(val) = extract_u64(body, "degree") {
                     st.degree = val as u16;
                 }
-                format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1)
+                format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
             }
             "timeout" => {
                 if let Some(val) = extract_u64(body, "value") {
@@ -198,7 +204,7 @@ impl DeviceSession for MockSession {
                 } else {
                     st.timeout = i32::MAX as u32;
                 }
-                format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1)
+                format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
             }
             "mode" => {
                 if let Some(val) = extract_u64(body, "value") {
@@ -206,17 +212,17 @@ impl DeviceSession for MockSession {
                 } else {
                     st.mode = 255;
                 }
-                format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1)
+                format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
             }
             "realtimeDisplay" => {
                 st.realtime_enabled = body.contains("true");
-                format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1)
+                format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
             }
             "displayInSleep" => {
                 st.display_in_sleep = body.contains("true");
-                format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1)
+                format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1))
             }
-            _ => format!("1 200\r\nAckNumber={}\r\n\r\n", seq + 1),
+            _ => format!("1 200\r\nAckNumber={}\r\n\r\n", seq.wrapping_add(1)),
         };
 
         let encoded = encode_message_report(resp_bytes.as_bytes())?;
@@ -253,4 +259,119 @@ fn extract_u64(json: &str, key: &str) -> Option<u64> {
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
     rest[..digits_end].parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use crate::{ClientConfig, DeviceClient};
+    use aigo_proto::{Command, ControlRequest, Method};
+    use std::time::Instant;
+
+    fn ready() -> (MockBackend, DeviceClient) {
+        let mock = MockBackend::new();
+        let cfg = ClientConfig {
+            heartbeat_interval: Duration::from_secs(60),
+            reconnect_interval: Duration::from_millis(20),
+            ..ClientConfig::default()
+        };
+        let client = DeviceClient::spawn_with_backend(mock.clone(), cfg).unwrap();
+        client.wait_ready(Duration::from_secs(2)).unwrap();
+        (mock, client)
+    }
+
+    #[test]
+    fn reject_stale_ack_and_device_error() {
+        let (mock, client) = ready();
+        // After conn, power, heartbeat the next request has sequence 4.
+        let mut st = mock.state.lock().unwrap();
+        for response in ["1 200\r\nAckNumber=4\r\n\r\n", "1 400\r\nAckNumber=5\r\n\r\n"] {
+            st.pending_responses.push_back(encode_message_report(response.as_bytes()).unwrap());
+        }
+        drop(st);
+        assert!(client.set_brightness(20).unwrap_err().to_string().contains("400"));
+        // The late success for sequence 4 must not satisfy sequence 5 either.
+        assert_eq!(client.set_timeout(120).unwrap().ack_number, Some(6));
+    }
+
+    #[test]
+    fn invalid_and_expired_requests_never_reach_transport() {
+        let (mock, client) = ready();
+        let before = mock.state.lock().unwrap().received_commands.len();
+        for cmd in [Command::Timeout, Command::Reboot, Command::FanLcdSet] {
+            let req = ControlRequest::json(Method::Post, cmd, 0, 0, b"{}");
+            assert!(client.send_request(req).is_err());
+        }
+        let req = ControlRequest::brightness(0, 0, 7);
+        assert!(client.send_request_timeout(req, Duration::ZERO).is_err());
+        client.probe_conn().unwrap();
+        let st = mock.state.lock().unwrap();
+        assert_eq!(&st.received_commands[before..], &["conn"]);
+        assert_eq!(st.brightness, 100);
+    }
+
+    #[test]
+    fn rejected_realtime_does_not_send_a_frame() {
+        let (mock, client) = ready();
+        mock.state.lock().unwrap().pending_responses.push_back(
+            encode_message_report(b"1 400\r\nAckNumber=5\r\n\r\n").unwrap(),
+        );
+        client.push_jpeg(vec![1, 2, 3], 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.status().last_error.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.status().last_error.is_some());
+        client.probe_conn().unwrap();
+        assert_eq!(client.status().frames_sent, 0);
+        assert!(mock.state.lock().unwrap().received_frames.is_empty());
+    }
+
+    #[test]
+    fn explicit_wake_while_unplugged_resumes_after_handshake() {
+        let (mock, client) = ready();
+        client.suspend_for_shutdown(false);
+        mock.set_connected(false);
+        assert!(client.set_power(true).is_err());
+        mock.set_connected(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.status().reconnect_count == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.status().reconnect_count > 0);
+        assert!(mock.state.lock().unwrap().powered_on);
+        client.set_realtime_display(true).unwrap();
+    }
+
+    #[test]
+    fn reconnect_respects_suspend_and_latest_settings() {
+        let (mock, client) = ready();
+        client.set_timeout(123).unwrap();
+        client.set_display_in_sleep(true).unwrap();
+        client.set_realtime_display(true).unwrap();
+        client.set_power(false).unwrap();
+        assert!(client.set_realtime_display(true).is_err());
+        mock.set_connected(false);
+        assert!(client.probe_conn().is_err());
+        {
+            let mut st = mock.state.lock().unwrap();
+            st.timeout = 0;
+            st.display_in_sleep = false;
+            st.powered_on = true;
+        }
+        mock.set_connected(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.status().reconnect_count == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.status().reconnect_count > 0);
+        let st = mock.state.lock().unwrap();
+        assert_eq!(st.timeout, 123);
+        assert!(st.display_in_sleep);
+        assert!(!st.powered_on);
+        assert!(!st.realtime_enabled);
+        drop(st);
+        client.set_power(true).unwrap();
+        assert!(mock.state.lock().unwrap().powered_on);
+    }
 }

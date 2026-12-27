@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
+    MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualQuery, FILE_MAP_READ,
+    MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, PAGE_READONLY,
 };
 
 const LHM_HTTP_RETRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -89,100 +90,122 @@ fn matches_pump_label(lower: &str) -> bool {
     lower.contains("pump") || lower.contains("aio") || lower.contains("water")
 }
 
-fn try_read_hwinfo() -> Option<ExternalSensorReadings> {
-    let handle = open_readonly_mapping(&["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"])?;
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-    let mut out = ExternalSensorReadings::default();
+struct ReadView(MEMORY_MAPPED_VIEW_ADDRESS);
 
-    if !view.Value.is_null() {
-        unsafe {
-            let base = view.Value as *const u8;
-            // HWiNFO_SENSORS_SHARED_MEM2 header (44 bytes):
-            // 0: dwSignature ("HWiS" = 0x53695748)
-            // 32: dwOffsetOfReadingSection, 36: dwSizeOfReadingElement, 40: dwNumReadingElements
-            let sig = read_u32_le(base, 0);
-            if sig == 0x5369_5748 {
-                let reading_off = read_u32_le(base, 32) as usize;
-                let reading_size = read_u32_le(base, 36) as usize;
-                let reading_count = read_u32_le(base, 40) as usize;
-
-                if reading_size >= 292 && reading_count > 0 && reading_count <= 4096 {
-                    out.source = Some("HWiNFO64");
-                    for i in 0..reading_count {
-                        let ptr = base.add(reading_off + i * reading_size);
-                        let sensor_type = read_u32_le(ptr, 0); // 1=Temp, 2=Volt, 3=Fan, 5=Power
-                        let orig = read_ascii_z(ptr.add(12), 128).to_ascii_lowercase();
-                        let user = read_ascii_z(ptr.add(140), 128).to_ascii_lowercase();
-                        let value = read_f64_le(ptr, 284) as f32;
-                        if !value.is_finite() {
-                            continue;
-                        }
-
-                        if sensor_type == 1 && value > 0.0 && value < 130.0 {
-                            if out.cpu_temp_c.is_none()
-                                && (matches_cpu_temp_label(&orig) || matches_cpu_temp_label(&user))
-                            {
-                                out.cpu_temp_c = Some(value);
-                            } else if out.gpu_hotspot_c.is_none()
-                                && (matches_gpu_hotspot_label(&orig)
-                                    || matches_gpu_hotspot_label(&user))
-                            {
-                                out.gpu_hotspot_c = Some(value);
-                            }
-                        } else if sensor_type == 5 && value >= 0.0 && value < 1000.0 {
-                            if out.cpu_power_w.is_none()
-                                && (matches_cpu_power_label(&orig)
-                                    || matches_cpu_power_label(&user))
-                            {
-                                out.cpu_power_w = Some(value);
-                            }
-                        } else if sensor_type == 3 && value >= 0.0 && value < 15000.0 {
-                            if out.pump_rpm.is_none()
-                                && (matches_pump_label(&orig) || matches_pump_label(&user))
-                            {
-                                out.pump_rpm = Some(value.round() as u32);
-                            } else if out.cpu_fan_rpm.is_none()
-                                && (orig.contains("cpu") || user.contains("cpu"))
-                            {
-                                out.cpu_fan_rpm = Some(value.round() as u32);
-                            }
-                        }
-                    }
-                }
-            }
-            UnmapViewOfFile(view);
-        }
-    }
-
-    unsafe {
-        CloseHandle(handle);
-    }
-
-    if out.source.is_some() {
-        Some(out)
-    } else {
-        None
+impl Drop for ReadView {
+    fn drop(&mut self) {
+        unsafe { UnmapViewOfFile(self.0); }
     }
 }
 
-fn try_read_aida64() -> Option<ExternalSensorReadings> {
-    let handle = open_readonly_mapping(&["AIDA64_SensorValues", "Global\\AIDA64_SensorValues"])?;
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-    let mut parsed = None;
-
-    if !view.Value.is_null() {
-        unsafe {
-            let base = view.Value as *const u8;
-            let xml = read_ascii_z(base, 65_536);
-            parsed = parse_aida64_xml(&xml);
-            UnmapViewOfFile(view);
+// Never build a Rust slice borrowing memory that another process can mutate.
+// Bound the copy by this mapping's committed region, not the producer's header.
+fn snapshot(names: &[&str], limit: usize, header: usize) -> Option<Vec<u8>> {
+    let handle = open_readonly_mapping(names)?;
+    let raw = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
+    unsafe { CloseHandle(handle); }
+    if raw.Value.is_null() {
+        return None;
+    }
+    let view = ReadView(raw);
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info);
+    if unsafe { VirtualQuery(view.0.Value, &mut info, size) } != size
+        || info.BaseAddress != view.0.Value
+        || info.State != MEM_COMMIT
+        || info.Protect != PAGE_READONLY
+    {
+        return None;
+    }
+    let len = info.RegionSize.min(limit);
+    if len < header {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    let base = view.0.Value.cast::<u8>();
+    // SAFETY: ReadView keeps the verified read-only region mapped until the
+    // copy and header recheck finish. All subsequent offsets use owned bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(base, buf.as_mut_ptr(), len);
+        for (i, &byte) in buf[..header].iter().enumerate() {
+            if base.add(i).read_volatile() != byte {
+                return None;
+            }
         }
     }
+    Some(buf)
+}
 
-    unsafe {
-        CloseHandle(handle);
+fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(buf.get(offset..)?.get(..4)?.try_into().ok()?))
+}
+
+fn try_read_hwinfo() -> Option<ExternalSensorReadings> {
+    let buf = snapshot(&["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"], 8 * 1024 * 1024, 44)?;
+    parse_hwinfo(&buf)
+}
+
+fn parse_hwinfo(buf: &[u8]) -> Option<ExternalSensorReadings> {
+    if read_u32_le(buf, 0)? != 0x5369_5748 {
+        return None;
     }
-    parsed
+    let offset = read_u32_le(buf, 32)? as usize;
+    let stride = read_u32_le(buf, 36)? as usize;
+    let count = read_u32_le(buf, 40)? as usize;
+    if offset < 44 || stride < 292 || !(1..=4096).contains(&count) {
+        return None;
+    }
+    let end = offset.checked_add(stride.checked_mul(count)?)?;
+    let mut out = ExternalSensorReadings {
+        source: Some("HWiNFO64"),
+        ..Default::default()
+    };
+    for row in buf.get(offset..end)?.chunks_exact(stride) {
+        let sensor_type = read_u32_le(row, 0)?;
+        let orig = read_ascii_z(&row[12..140]).to_ascii_lowercase();
+        let user = read_ascii_z(&row[140..268]).to_ascii_lowercase();
+        let value = f64::from_le_bytes(row[284..292].try_into().ok()?) as f32;
+        if !value.is_finite() {
+            continue;
+        }
+
+        if sensor_type == 1 && value > 0.0 && value < 130.0 {
+            if out.cpu_temp_c.is_none()
+                && (matches_cpu_temp_label(&orig) || matches_cpu_temp_label(&user))
+            {
+                out.cpu_temp_c = Some(value);
+            } else if out.gpu_hotspot_c.is_none()
+                && (matches_gpu_hotspot_label(&orig)
+                    || matches_gpu_hotspot_label(&user))
+            {
+                out.gpu_hotspot_c = Some(value);
+            }
+        } else if sensor_type == 5 && value >= 0.0 && value < 1000.0 {
+            if out.cpu_power_w.is_none()
+                && (matches_cpu_power_label(&orig)
+                    || matches_cpu_power_label(&user))
+            {
+                out.cpu_power_w = Some(value);
+            }
+        } else if sensor_type == 3 && value >= 0.0 && value < 15000.0 {
+            if out.pump_rpm.is_none()
+                && (matches_pump_label(&orig) || matches_pump_label(&user))
+            {
+                out.pump_rpm = Some(value.round() as u32);
+            } else if out.cpu_fan_rpm.is_none()
+                && (orig.contains("cpu") || user.contains("cpu"))
+            {
+                out.cpu_fan_rpm = Some(value.round() as u32);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn try_read_aida64() -> Option<ExternalSensorReadings> {
+    let buf = snapshot(&["AIDA64_SensorValues", "Global\\AIDA64_SensorValues"], 65_536, 0)?;
+    let end = buf.iter().position(|&b| b == 0)?;
+    parse_aida64_xml(&String::from_utf8_lossy(&buf[..end]))
 }
 
 /// Parses AIDA64 shared-memory XML snippets (`<temp>`, `<pwr>`, `<fan>`).
@@ -278,37 +301,8 @@ fn extract_xml_tag<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 fn try_read_afterburner() -> Option<ExternalSensorReadings> {
-    let handle = open_readonly_mapping(&["MAHMSharedMemory", "Global\\MAHMSharedMemory"])?;
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-    let mut parsed = None;
-
-    if !view.Value.is_null() {
-        unsafe {
-            let base = view.Value as *const u8;
-            let sig = read_u32_le(base, 0);
-            if sig == 0x4D41_484D {
-                let header_size = read_u32_le(base, 8) as usize;
-                let entry_count = read_u32_le(base, 12) as usize;
-                let entry_size = read_u32_le(base, 16) as usize;
-                if header_size >= 20
-                    && header_size <= 1024
-                    && entry_size >= 1304
-                    && entry_size <= 4096
-                    && entry_count <= 512
-                {
-                    let total_len = header_size.saturating_add(entry_count.saturating_mul(entry_size));
-                    let slice = std::slice::from_raw_parts(base, total_len);
-                    parsed = parse_mahm_buffer(slice);
-                }
-            }
-            UnmapViewOfFile(view);
-        }
-    }
-
-    unsafe {
-        CloseHandle(handle);
-    }
-    parsed
+    let buf = snapshot(&["MAHMSharedMemory", "Global\\MAHMSharedMemory"], 1024 + 512 * 4096, 20)?;
+    parse_mahm_buffer(&buf)
 }
 
 /// Parses MSI Afterburner `MAHMSharedMemory` binary buffer.
@@ -324,7 +318,10 @@ pub fn parse_mahm_buffer(buf: &[u8]) -> Option<ExternalSensorReadings> {
     let entry_count = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]) as usize;
     let entry_size = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]) as usize;
 
-    if header_size < 20 || entry_size < 1304 || entry_count == 0 || entry_count > 512 {
+    if !(20..=1024).contains(&header_size)
+        || !(1304..=4096).contains(&entry_size)
+        || !(1..=512).contains(&entry_count)
+    {
         return None;
     }
     let required = header_size.checked_add(entry_count.checked_mul(entry_size)?)?;
@@ -368,41 +365,30 @@ pub fn parse_mahm_buffer(buf: &[u8]) -> Option<ExternalSensorReadings> {
 }
 
 fn try_read_lhm_json() -> Option<ExternalSensorReadings> {
-    let handle = open_readonly_mapping(&["Global\\LHM_SharedMemory", "Local\\LHM_SharedMemory"])?;
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-    let mut out = ExternalSensorReadings::default();
+    let buf = snapshot(&["Global\\LHM_SharedMemory", "Local\\LHM_SharedMemory"], 65_540, 4)?;
+    parse_lhm_mapping(&buf)
+}
 
-    if !view.Value.is_null() {
-        unsafe {
-            let base = view.Value as *const u8;
-            let len = read_u32_le(base, 0) as usize;
-            if len > 2 && len < 65_536 {
-                let slice = std::slice::from_raw_parts(base.add(4), len);
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(slice) {
-                    out.source = Some("LibreHardwareMonitor");
-                    out.cpu_temp_c = val.get("cpu_temp").and_then(|v| v.as_f64()).map(|v| v as f32);
-                    out.cpu_power_w = val.get("cpu_power").and_then(|v| v.as_f64()).map(|v| v as f32);
-                    out.cpu_fan_rpm = val.get("cpu_fan_rpm").and_then(|v| v.as_u64()).map(|v| v as u32);
-                    out.pump_rpm = val.get("pump_rpm").and_then(|v| v.as_u64()).map(|v| v as u32);
-                    out.gpu_hotspot_c = val
-                        .get("gpu_hotspot")
-                        .and_then(|v| v.as_f64())
-                        .map(|v| v as f32);
-                }
-            }
-            UnmapViewOfFile(view);
-        }
+fn parse_lhm_mapping(buf: &[u8]) -> Option<ExternalSensorReadings> {
+    let len = read_u32_le(buf, 0)? as usize;
+    if !(3..65_536).contains(&len) {
+        return None;
     }
-
-    unsafe {
-        CloseHandle(handle);
-    }
-
-    if out.source.is_some() {
-        Some(out)
-    } else {
-        None
-    }
+    let val = serde_json::from_slice::<serde_json::Value>(buf.get(4..4 + len)?).ok()?;
+    let obj = val.as_object()?;
+    let number = |key: &str| {
+        let value = obj.get(key)?.as_f64()? as f32;
+        value.is_finite().then_some(value)
+    };
+    let rpm = |key: &str| u32::try_from(obj.get(key)?.as_u64()?).ok();
+    Some(ExternalSensorReadings {
+        source: Some("LibreHardwareMonitor"),
+        cpu_temp_c: number("cpu_temp"),
+        cpu_power_w: number("cpu_power"),
+        cpu_fan_rpm: rpm("cpu_fan_rpm"),
+        pump_rpm: rpm("pump_rpm"),
+        gpu_hotspot_c: number("gpu_hotspot"),
+    })
 }
 
 fn try_read_lhm_http_throttled() -> Option<ExternalSensorReadings> {
@@ -518,27 +504,40 @@ fn parse_leading_f32(s: &str) -> Option<f32> {
     normalized.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-unsafe fn read_u32_le(base: *const u8, offset: usize) -> u32 {
-    let mut b = [0u8; 4];
-    std::ptr::copy_nonoverlapping(base.add(offset), b.as_mut_ptr(), 4);
-    u32::from_le_bytes(b)
-}
-
-unsafe fn read_f64_le(base: *const u8, offset: usize) -> f64 {
-    let mut b = [0u8; 8];
-    std::ptr::copy_nonoverlapping(base.add(offset), b.as_mut_ptr(), 8);
-    f64::from_le_bytes(b)
-}
-
-unsafe fn read_ascii_z(ptr: *const u8, max_len: usize) -> String {
-    let slice = std::slice::from_raw_parts(ptr, max_len);
-    let len = slice.iter().position(|&b| b == 0).unwrap_or(max_len);
+fn read_ascii_z(slice: &[u8]) -> String {
+    let len = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     String::from_utf8_lossy(&slice[..len]).into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_mapped_sensor_records() {
+        let mut hw = vec![0u8; 44 + 292];
+        for (i, n) in [(0, 0x5369_5748u32), (32, 44), (36, 292), (40, 1), (44, 1)] {
+            hw[i..i + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        hw[56..59].copy_from_slice(b"CPU");
+        hw[328..].copy_from_slice(&60.0f64.to_le_bytes());
+        assert_eq!(parse_hwinfo(&hw).unwrap().cpu_temp_c, Some(60.0));
+        for n in 0..hw.len() {
+            assert!(parse_hwinfo(&hw[..n]).is_none());
+        }
+        for offset in [32, 36, 40] {
+            let mut bad = hw.clone();
+            bad[offset..offset + 4].fill(0xff);
+            assert!(parse_hwinfo(&bad).is_none());
+        }
+        assert_eq!(read_ascii_z(b"abc"), "abc");
+        assert!(parse_lhm_mapping(&[0xff; 4]).is_none());
+        assert!(parse_lhm_mapping(&[8, 0, 0, 0, b'{']).is_none());
+        let json = br#"{"pump_rpm":1800}"#;
+        let mut data = (json.len() as u32).to_le_bytes().to_vec();
+        data.extend(json);
+        assert_eq!(parse_lhm_mapping(&data).unwrap().pump_rpm, Some(1800));
+    }
 
     #[test]
     fn parse_aida64_ryzen_xml() {

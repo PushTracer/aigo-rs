@@ -129,6 +129,21 @@ impl ThemeManifest {
         if manifest.width == 0 || manifest.height == 0 {
             return Err("theme width/height must be positive".to_string());
         }
+        // EditorSave uses this ID as a Windows filename under the theme directory.
+        // Reject path components, drive prefixes, ADS and DOS device aliases.
+        let id = &manifest.id;
+        let stem = id.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n));
+        if id.trim().is_empty()
+            || id.ends_with(['.', ' '])
+            || id.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+            || id.chars().any(char::is_control)
+            || reserved
+        {
+            return Err("theme id must be a safe filename without a path".into());
+        }
         Ok(manifest)
     }
 

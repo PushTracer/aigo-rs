@@ -70,6 +70,7 @@ const MENU_EXIT: usize = 1004;
 static SESSION_CMD_TX: Mutex<Option<mpsc::Sender<UiCommand>>> = Mutex::new(None);
 static POWER_SUSPEND_CB: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
 static SUSPENDED_GUARD: AtomicBool = AtomicBool::new(false);
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static SESSION_SLEEP_ON_LOCK: AtomicBool = AtomicBool::new(true);
 static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
@@ -95,8 +96,44 @@ fn trigger_sync_suspend() {
     }
 }
 
-fn clear_suspend_guard() {
-    SUSPENDED_GUARD.store(false, Ordering::SeqCst);
+fn sync_session_power() {
+    if let Ok(g) = SESSION_CMD_TX.lock() {
+        if let Some(ref tx) = *g {
+            let _ = tx.send(UiCommand::SyncSessionPower);
+        }
+    }
+}
+
+fn resume_system() {
+    // Both windows receive resume broadcasts. Only the first releases sleep.
+    if SUSPENDED_GUARD.swap(false, Ordering::SeqCst) {
+        sync_session_power();
+    }
+}
+
+pub fn system_suspended() -> bool {
+    SUSPENDED_GUARD.load(Ordering::SeqCst)
+}
+
+pub fn locked_for_sleep() -> bool {
+    SESSION_LOCKED.load(Ordering::SeqCst) && SESSION_SLEEP_ON_LOCK.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn resume_broadcasts_are_deduplicated_and_do_not_unlock_the_session() {
+    let (tx, rx) = mpsc::channel();
+    *SESSION_CMD_TX.lock().unwrap() = Some(tx);
+    SESSION_LOCKED.store(true, Ordering::SeqCst);
+    SUSPENDED_GUARD.store(true, Ordering::SeqCst);
+    resume_system();
+    resume_system();
+    assert!(matches!(rx.try_recv(), Ok(UiCommand::SyncSessionPower)));
+    assert!(rx.try_recv().is_err());
+    assert!(!system_suspended());
+    assert!(locked_for_sleep());
+    SESSION_LOCKED.store(false, Ordering::SeqCst);
+    *SESSION_CMD_TX.lock().unwrap() = None;
 }
 
 /// Attaches stdout/stderr to the parent terminal when a GUI-subsystem binary is
@@ -317,12 +354,7 @@ unsafe extern "system" fn main_window_subclass_proc(
             return 1;
         }
         if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
-            clear_suspend_guard();
-            if let Ok(g) = SESSION_CMD_TX.lock() {
-                if let Some(ref tx) = *g {
-                    let _ = tx.send(UiCommand::SetPower(true));
-                }
-            }
+            resume_system();
             return 1;
         }
     }
@@ -515,7 +547,6 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     match cmd as usize {
         MENU_SHOW => restore_main_window(),
         MENU_WAKE => {
-            clear_suspend_guard();
             if let Ok(g) = SESSION_CMD_TX.lock() {
                 if let Some(ref tx) = *g {
                     let _ = tx.send(UiCommand::SetPower(true));
@@ -562,20 +593,12 @@ unsafe extern "system" fn session_wnd_proc(
             0
         }
         WM_WTSSESSION_CHANGE => {
-            if wparam == WTS_SESSION_LOCK {
-                if SESSION_SLEEP_ON_LOCK.load(Ordering::Relaxed) {
-                    if let Ok(g) = SESSION_CMD_TX.lock() {
-                        if let Some(ref tx) = *g {
-                            let _ = tx.send(UiCommand::SetPower(false));
-                        }
-                    }
-                }
-            } else if wparam == WTS_SESSION_UNLOCK {
-                clear_suspend_guard();
-                if let Ok(g) = SESSION_CMD_TX.lock() {
-                    if let Some(ref tx) = *g {
-                        let _ = tx.send(UiCommand::SetPower(true));
-                    }
+            if matches!(wparam, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
+                let locked = wparam == WTS_SESSION_LOCK;
+                if SESSION_LOCKED.swap(locked, Ordering::SeqCst) != locked
+                    && SESSION_SLEEP_ON_LOCK.load(Ordering::Relaxed)
+                {
+                    sync_session_power();
                 }
             }
             0
@@ -584,12 +607,7 @@ unsafe extern "system" fn session_wnd_proc(
             if wparam == PBT_APMSUSPEND {
                 trigger_sync_suspend();
             } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
-                clear_suspend_guard();
-                if let Ok(g) = SESSION_CMD_TX.lock() {
-                    if let Some(ref tx) = *g {
-                        let _ = tx.send(UiCommand::SetPower(true));
-                    }
-                }
+                resume_system();
             }
             1
         }

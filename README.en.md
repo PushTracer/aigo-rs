@@ -4,8 +4,8 @@
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p><strong>Lightweight native Rust + <a href="https://github.com/W-Mai/mirui">mirui</a> control center for AIGO / Byyeetek USB AIO LCD displays</strong></p>
   <p>
-    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.0-00dcff?style=flat-square" /></a>
-    <img alt="Rust" src="https://img.shields.io/badge/rust-1.85+-orange?style=flat-square" />
+    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.1-00dcff?style=flat-square" /></a>
+    <img alt="Rust" src="https://img.shields.io/badge/rust-1.88+-orange?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
   </p>
@@ -23,10 +23,10 @@
 
 The official AIGO v1.5.6 client bundles Electron + Chromium + OpenCV + FFmpeg — over **500 MB** just to drive a 320×320 AIO cooler LCD. Built on the open reverse-engineered protocol [byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol), **AIGO-RS** is a lightweight native Rust replacement powered by **`mirui 0.64`** + **`mirvm 0.64`**:
 
-| Metric | Official AIGO v1.5.6 | **AIGO-RS v1.1.0** |
+| Metric | Official AIGO v1.5.6 | **AIGO-RS v1.1.1** |
 | --- | --- | --- |
 | Stack | Electron 25 + Chromium 114 + Vue | **Rust + `mirui 0.64` + `mirvm 0.64`** |
-| Binary size | **500+ MB** | **`~5.8 MB`** (`aigo-rs.exe`) |
+| Binary size | **500+ MB** | **`~10.7 MiB`** (`aigo-rs.exe`) |
 | Video FPS (320×320) | 23.08 FPS | **Selectable 10 / 15 / 20 / 24 / 30 FPS (PTS-synced)** |
 | Decode/render (1088×1088 MP4) | Offscreen browser capture | **`~9.6 ms` avg** (native Media Foundation + fixed-point scaler) |
 | USB HID transfer | — | **`~4.5 ms` / frame** |
