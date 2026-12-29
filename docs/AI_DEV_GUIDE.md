@@ -4,6 +4,12 @@
 
 本文档配合根目录 [AGENTS.md](../AGENTS.md) 使用，记录已解决的关键边界条件、Win32 特性以及性能不变量，避免后续 AI 代理或贡献者重复踩坑。
 
+## 工作区模块索引
+
+- [传输调度](../crates/aigo-transport/src/worker/scheduler.rs)由单个线程持有会话与序号。连接与身份复核在 `connection.rs`，握手和请求应答在 `control.rs`，分片写入在 `stream.rs`。每个分片都检查暂停状态。只有完整提交的帧才能计数和回收。
+- [MF 解码](../crates/aigo-media/src/mf_video/decode.rs)管理媒体类型、样本和缓冲锁。COM 接口、选帧和缩放分别见 `com.rs`、`pts.rs` 和 `scaler.rs`。转换时必须保持缓冲锁，按有符号行距处理倒置图像。
+- [模块静态检查](../crates/aigo-render/src/mirx_host/validation.rs)供安装和运行共用。安装阶段不执行模块。`reload.rs` 负责挂载候选与替换，`runtime.rs` 负责 VM 状态与渲染，`bindings.rs` 提供只读接口，`demo.rs` 生成示例。参见[主题 SDK](THEME_SDK.md)。
+
 ---
 
 ## 1. 关机 / 睡眠 Logo 循环修复机制

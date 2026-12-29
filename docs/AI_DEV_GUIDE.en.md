@@ -4,6 +4,12 @@
 
 This document complements [AGENTS.md](../AGENTS.md) with non-obvious invariants, Win32 quirks, and performance engineering details so future AI agents and human contributors don't accidentally reintroduce solved bugs.
 
+## Workspace module map
+
+- The [transport scheduler](../crates/aigo-transport/src/worker/scheduler.rs) owns the session and sequence numbers. See `connection.rs` for identity checks, `control.rs` for handshakes and replies, and `stream.rs` for per-packet pause checks. Only complete writes count and release their JPEG buffer for reuse.
+- [MF decoding](../crates/aigo-media/src/mf_video/decode.rs) owns format negotiation, samples and locks. COM wrappers, timing and scaling live in `com.rs`, `pts.rs` and `scaler.rs`. Keep the buffer locked during conversion and use signed pitch for bottom-up frames.
+- [Static module validation](../crates/aigo-render/src/mirx_host/validation.rs) runs during package import and runtime loading. Import never executes guest code. See `reload.rs` for candidate mounting and replacement, `runtime.rs` for VM state and rendering, `bindings.rs` for read-only interfaces and `demo.rs` for the example generator. See the [theme SDK](THEME_SDK.md).
+
 ---
 
 ## 1. Shutdown & Sleep Logo-Loop Prevention

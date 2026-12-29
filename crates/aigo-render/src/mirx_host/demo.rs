@@ -493,6 +493,8 @@ fn first_tick_and_repeated_vm_traps_preserve_fallback_and_allow_retry() {
     let mut vm = MirxThemeManager::default();
     vm.load_file(&path).unwrap();
     let bad = build_demo("bad first tick", |_, _| vec![Inst::new(Op::Trap, 0, 7)]).unwrap();
+    // Static package validation must not mount or tick a module on import.
+    super::validate_module(&bad).unwrap();
     fs::write(&path, bad).unwrap();
     assert!(vm.load_file(&path).is_err());
     assert_eq!(vm.reload_count(), 1);
@@ -532,8 +534,29 @@ fn first_tick_and_repeated_vm_traps_preserve_fallback_and_allow_retry() {
         assert_eq!(vm.paused(), i == 3);
     }
     assert!(render(&mut vm).unwrap_err().contains("paused"));
+    let mut engine = crate::RenderEngine::try_new(crate::preset_clean_clock(), vec![]).unwrap();
+    let fallback_mask = engine.required_telemetry_mask();
+    let module_mask = vm.telemetry_mask();
+    assert_ne!(fallback_mask, module_mask);
+    std::mem::swap(engine.mirx_manager_mut(), &mut vm);
+    assert_eq!(engine.required_telemetry_mask(), fallback_mask);
+    let scratch = Vec::with_capacity(320 * 320 * 3);
+    let ptr = scratch.as_ptr();
+    let frame = engine
+        .render_reusing(
+            &TelemetrySnapshot::default(),
+            &[],
+            TempUnit::Celsius,
+            scratch,
+            Vec::new(),
+        )
+        .unwrap();
+    assert!(frame.mirx_fallback_notice.unwrap().contains("paused"));
+    assert_eq!(frame.rgb.as_ptr(), ptr);
     fs::write(&path, good).unwrap();
-    assert!(vm.retry_active().unwrap());
+    assert!(engine.mirx_manager_mut().retry_active().unwrap());
+    assert_eq!(engine.required_telemetry_mask(), module_mask);
+    std::mem::swap(engine.mirx_manager_mut(), &mut vm);
     assert!(!vm.paused());
     render(&mut vm).unwrap();
     fs::remove_file(path).unwrap();
@@ -612,7 +635,7 @@ fn conditional_loop_is_bounded_by_actual_vm_fuel() {
     })
     .unwrap();
     let module = Module::from_mirx(bytes).unwrap();
-    verify_callback_exits(&module).unwrap();
+    validation::verify_callback_exits(&module).unwrap();
     let mut rt = MirxRuntimeState::new(320, 320).unwrap();
     let id = rt.app.load_module(&module).unwrap().id();
     let call = |rt: &mut MirxRuntimeState, x| {
@@ -709,4 +732,93 @@ fn mirx_native_aigo_api_reads_live_telemetry() {
     assert_eq!(gpu_f, Val::i32(136));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sdk_v1_matches_model_slots_to_every_read_only_native_call() {
+    let fields = [
+        ("cpu_usage", 42),
+        ("cpu_temp", 77),
+        ("cpu_freq", 4200),
+        ("gpu_temp", 149),
+        ("gpu_usage", 75),
+        ("gpu_power", 126),
+        ("gpu_freq", 1875),
+        ("mem_usage", 46),
+        ("disk_usage", 22),
+        ("uptime_secs", i32::MAX),
+        ("clock_hour", 12),
+        ("clock_min", 34),
+        ("clock_sec", 56),
+    ];
+    let snap = TelemetrySnapshot {
+        cpu_usage_pct: 41.6,
+        cpu_temp_c: Some(25.),
+        cpu_freq_mhz: Some(4200),
+        gpu_temp_c: Some(65.),
+        gpu_usage_pct: Some(75.),
+        gpu_power_w: Some(125.6),
+        gpu_freq_mhz: Some(1875),
+        mem_usage_pct: 46.,
+        disk_usage_pct: 22.,
+        uptime_secs: u64::MAX,
+        clock_hms: "12:34:56".into(),
+        ..Default::default()
+    };
+    let desc = aigo_api::AigoTelemetryApi::description();
+    assert_eq!(desc.version, 1);
+    assert_eq!(desc.callables().count(), fields.len());
+    let mut b = ModuleBuilder::new()
+        .with_capabilities(CapabilityMask::MODELS.union(CapabilityMask::HOST_WRITE));
+    b.add_model(
+        "AigoTelemetryV1",
+        false,
+        &fields.map(|(name, _)| (name, ModelFieldSchema::FLAG_OBSERVED, Val::i32(0))),
+    );
+    let dep = b.add_native_dependency(desc.namespace, desc.version, desc.fingerprint);
+    for (name, _) in fields {
+        let id = desc
+            .callables()
+            .find_map(|(id, c)| match c {
+                CallableRef::Fn { item, .. } if item.name == name => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        let import = b.add_native_import(dep, id, 0, 1);
+        b.add_function_slots(
+            name,
+            FunctionFlags::NONE,
+            FunctionSlots {
+                param_slots: 0,
+                ret_slots: 1,
+                local_slots: 0,
+                max_stack: 2,
+            },
+            vec![Inst::new(Op::NativeCall, 0, import), Inst::op(Op::Ret)],
+        );
+    }
+    let module = Module::from_mirx(b.encode_mirx().unwrap()).unwrap();
+    let mut rt = MirxRuntimeState::new(320, 320).unwrap();
+    let id = rt.app.load_module(&module).unwrap().id();
+    rt.module_id = Some(id);
+    rt.bind_telemetry_model(id);
+    for sample in [&snap, &TelemetrySnapshot::default()] {
+        rt.push_telemetry(sample, TempUnit::Fahrenheit).unwrap();
+        for (idx, (name, expected)) in fields.iter().enumerate() {
+            let value = rt.app.call_module_fn(id, name, &[]).unwrap();
+            let runtime = rt.app.world.resource::<VmRuntime>().unwrap();
+            let slot = runtime.find_model_slot(id, "AigoTelemetryV1").unwrap();
+            let model = runtime.get_model_slot(slot).unwrap();
+            assert_eq!(model.fields[idx].value, value, "{name}");
+            if sample.cpu_temp_c.is_some() {
+                assert_eq!(value, Val::i32(*expected), "{name}");
+            } else if matches!(
+                *name,
+                "cpu_temp" | "cpu_freq" | "gpu_temp" | "gpu_usage" | "gpu_freq" | "gpu_power"
+            ) {
+                assert_eq!(value, Val::i32(-1), "{name}");
+            }
+        }
+    }
+    rt.teardown_module();
 }

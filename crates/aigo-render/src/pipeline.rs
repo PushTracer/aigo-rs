@@ -441,7 +441,7 @@ impl RenderEngine {
 
     /// Returns the telemetry collectors required by the active theme (legacy modules use `ALL`).
     pub fn required_telemetry_mask(&self) -> aigo_telemetry::TelemetryMask {
-        if self.mirx.active().is_some() {
+        if self.mirx.active().is_some() && !self.mirx.paused() {
             self.mirx.telemetry_mask()
         } else {
             self.active_theme.required_telemetry_mask()
@@ -537,7 +537,12 @@ impl RenderEngine {
         let bg_ref = dynamic_bg.or(self.static_bg_rgb.as_deref());
 
         let decoded = Instant::now();
-        let mut rgb = if self.mirx.active().is_some() {
+        // Continue polling above for a corrected module. During suspension draw
+        // the fallback directly into the caller's reusable RGB buffer.
+        if self.mirx.paused() && fallback_notice.is_none() {
+            fallback_notice = Some("VM paused after three failures".into());
+        }
+        let mut rgb = if self.mirx.active().is_some() && !self.mirx.paused() {
             match self.mirx.render_reusing(
                 (self.active_theme.width, self.active_theme.height),
                 snap,

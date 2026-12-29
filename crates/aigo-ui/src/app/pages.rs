@@ -42,17 +42,23 @@ impl DesktopPainter {
         // Live Stats Pill under Bezel
         self.card(cx, py + 362, 352, 74, 14.0);
         let media_lbl = st
-            .active_media_label
+            .mirx_active_name
             .as_deref()
+            .or(st.active_media_label.as_deref())
             .unwrap_or(UiStrings::page(st.config.language, "默认仪表主题"));
+        let alarm = st.temperature_hot == Some(true);
         self.text(
-            media_lbl,
+            if alarm {
+                UiStrings::page(st.config.language, "高温 · 顶部警示中")
+            } else {
+                media_lbl
+            },
             cx + 18,
             py + 374,
             316,
             22,
             13.5,
-            TEXT_PRI,
+            if alarm { CORAL } else { TEXT_PRI },
             true,
             false,
         );
@@ -130,7 +136,7 @@ impl DesktopPainter {
         for (i, (id, title, sub, col)) in presets.iter().enumerate() {
             let bx = rx + 20 + i as i32 * 142;
             let by = cy + 102;
-            let active = st.config.active_theme_id.contains(id);
+            let active = st.mirx_active_name.is_none() && st.config.active_theme_id.contains(id);
             let hov = self.is_hovered(bx, by, 132, 80);
             self.fill_rr(
                 bx,
@@ -896,18 +902,47 @@ impl DesktopPainter {
             BG_CTRL,
             HitAction::EditField(4),
         );
-        self.btn(
-            (cx + 400, cy + 2, 210, 30),
-            UiStrings::page(st.config.language, "量程 min,max"),
-            BG_CTRL,
-            HitAction::EditField(5),
-        );
-        self.btn(
-            (cx + 620, cy + 2, 218, 30),
-            UiStrings::page(st.config.language, "告警阈值 %"),
-            BG_CTRL,
-            HitAction::EditField(6),
-        );
+        if let Some(w) = st.editor.selected_widget().filter(|w| {
+            st.mirx_active_name.is_none() && !w.options.locked && w.kind.supports_range()
+        }) {
+            self.btn(
+                (cx + 400, cy + 2, 210, 30),
+                UiStrings::page(st.config.language, "量程 min,max"),
+                BG_CTRL,
+                HitAction::EditField(5),
+            );
+            let current = w
+                .options
+                .warn_at
+                .map_or_else(|| "—".to_string(), |ratio| format!("{:.2}%", ratio * 100.));
+            self.btn(
+                (cx + 620, cy + 2, 218, 30),
+                &format!(
+                    "{}  {}",
+                    UiStrings::page(st.config.language, "组件告警"),
+                    current
+                ),
+                BG_CTRL,
+                HitAction::EditField(6),
+            );
+        } else {
+            let msg = if st.mirx_active_name.is_some() {
+                "动态主题 · 温度告警见系统设置"
+            } else {
+                "选择未锁定的数值组件以设置量程和告警"
+            };
+            self.text(
+                UiStrings::page(st.config.language, msg),
+                cx + 400,
+                cy + 2,
+                438,
+                30,
+                12.5,
+                TEXT_MUTED,
+                false,
+                false,
+            );
+        }
 
         // Left: Draggable Bezel Canvas
         let px = cx + 16;
@@ -915,7 +950,7 @@ impl DesktopPainter {
         self.draw_bezel_preview(st, px, py);
         let (x, y, w, h) = self.viewport.bounds(px, py);
         let theme = st.editor.theme();
-        if self.viewport.size == (theme.width, theme.height) {
+        if st.mirx_active_name.is_none() && self.viewport.size == (theme.width, theme.height) {
             self.zones.push(HitZone {
                 x,
                 y,
@@ -928,7 +963,9 @@ impl DesktopPainter {
 
         let sel_opt = st.editor.selected_widget().cloned();
         let sel_info = st.editor.selected_index_info();
-        self.draw_editor_selection_overlay(&st.editor, px, py);
+        if st.mirx_active_name.is_none() {
+            self.draw_editor_selection_overlay(&st.editor, px, py);
+        }
 
         // Compact Layer Switcher & Quick Edit Strip below Canvas
         self.card(cx, py + 362, 352, 126, 14.0);
@@ -1520,8 +1557,16 @@ impl DesktopPainter {
                 self.text(
                     &format!(
                         "{}   {}|  Enter",
-                        ["X", "Y", "W", "H", "Text / key", "Min,max", "%"][field],
-                        shelf_label(&value, 32)
+                        [
+                            "X",
+                            "Y",
+                            "W",
+                            "H",
+                            "Text / key",
+                            "Min,max",
+                            "0–100% (empty = off)"
+                        ][field],
+                        shelf_label(&value, if field == 6 { 12 } else { 32 })
                     ),
                     rx + 30,
                     ry + 489,
@@ -1808,8 +1853,17 @@ impl DesktopPainter {
                         BG_CARD_ALT
                     },
                 );
+                let extension = if path.ends_with("layout.json")
+                    && path
+                        .parent()
+                        .is_some_and(|p| p.extension().is_some_and(|ext| ext == "aigo"))
+                {
+                    "aigo"
+                } else {
+                    "json"
+                };
                 self.text(
-                    &shelf_label(&format!("{label}.json"), 39),
+                    &shelf_label(&format!("{label}.{extension}"), 39),
                     rx + 34,
                     iy,
                     (rw - 126) as u32,
@@ -1891,7 +1945,8 @@ impl DesktopPainter {
             for (i, entry) in st.mirx_themes.iter().skip(start).take(3).enumerate() {
                 let my = ry + 378 + i as i32 * 38;
                 let fname = format!("{}.mirx", entry.name);
-                let active = st.mirx_active_name.as_deref() == Some(fname.as_str());
+                let active = st.mirx_active_name.is_some()
+                    && st.config.active_mirx_path.as_ref() == Some(&entry.path);
                 let hov = self.is_hovered(rx + 22, my, rw - 44, 32);
                 self.fill_rr(
                     rx + 22,
@@ -1921,7 +1976,9 @@ impl DesktopPainter {
                     active,
                     false,
                 );
-                let badge = if active {
+                let badge = if active && st.vm_paused {
+                    UiStrings::page(st.config.language, "已暂停")
+                } else if active {
                     UiStrings::page(st.config.language, "运行中")
                 } else {
                     UiStrings::page(st.config.language, "点击加载")
@@ -1933,7 +1990,13 @@ impl DesktopPainter {
                     80,
                     32,
                     11.2,
-                    if active { GREEN } else { TEXT_MUTED },
+                    if active && st.vm_paused {
+                        CORAL
+                    } else if active {
+                        GREEN
+                    } else {
+                        TEXT_MUTED
+                    },
                     active,
                     true,
                 );
@@ -1948,12 +2011,12 @@ impl DesktopPainter {
             }
         }
         if let Some(ref err) = st.mirx_error {
-            let short_err = shelf_label(err, 32);
+            let short_err = shelf_label(err, 28);
             self.text(
                 &short_err,
                 rx + 22,
                 ry + 500,
-                (rw - 44) as u32,
+                (rw - 160) as u32,
                 20,
                 11.2,
                 CORAL,
@@ -2312,15 +2375,84 @@ impl DesktopPainter {
 
             self.text(
                 l[12],
-                cx + 24,
-                cy + 232,
-                792,
+                cx + 218,
+                cy + 72,
+                598,
                 22,
                 12.2,
                 TEXT_MUTED,
                 false,
                 false,
             );
+            let limit = st.config.temperature_alert_c;
+            let title = UiStrings::page(st.config.language, "温度告警");
+            self.btn(
+                (cx + 24, cy + 223, 250, 36),
+                &format!("{}  {}", title, l[if limit.is_some() { 10 } else { 11 }]),
+                if st.temperature_hot == Some(true) {
+                    CORAL_BG
+                } else if limit.is_some() {
+                    GREEN_BG
+                } else {
+                    BG_CTRL
+                },
+                HitAction::Send(UiCommand::ToggleTemperatureAlert),
+            );
+            if let Some(c) = limit {
+                let unit = st.config.temp_unit;
+                self.text(
+                    &format!("{:.0} {}", unit.convert_from_c(c.into()), unit.suffix()),
+                    cx + 348,
+                    cy + 223,
+                    138,
+                    36,
+                    15.,
+                    TEXT_PRI,
+                    true,
+                    true,
+                );
+                for (x, delta, label) in [(292, -1, "−"), (494, 1, "+")] {
+                    if (40..=115).contains(&(i16::from(c) + i16::from(delta))) {
+                        self.btn(
+                            (cx + x, cy + 223, 48, 36),
+                            label,
+                            BG_CTRL,
+                            HitAction::Send(UiCommand::AdjustTemperatureAlert(delta)),
+                        );
+                    }
+                }
+                let (msg, color) = match st.temperature_hot {
+                    Some(true) => ("高温 · 顶部警示中", CORAL),
+                    Some(false) => ("监测中 · 连续 3 次触发", TEXT_SEC),
+                    None => ("等待温度数据", AMBER),
+                };
+                self.text(
+                    UiStrings::page(st.config.language, msg),
+                    cx + 560,
+                    cy + 223,
+                    256,
+                    36,
+                    13.,
+                    color,
+                    true,
+                    false,
+                );
+            } else {
+                self.text(
+                    UiStrings::page(
+                        st.config.language,
+                        "CPU 或 GPU 持续高温时，在画面顶部显示警示条",
+                    ),
+                    cx + 292,
+                    cy + 223,
+                    524,
+                    36,
+                    13.,
+                    TEXT_SEC,
+                    false,
+                    false,
+                );
+            }
             self.btn(
                 (cx + 24, cy + 266, 180, 38),
                 l[13],

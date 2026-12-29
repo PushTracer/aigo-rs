@@ -1,4 +1,54 @@
-# AIGO-RS v1.2.2 发布版与 0.65 依赖验证
+# AIGO-RS v1.2.3 发布验证与 0.65 依赖验证
+
+正式版包含[候选包之后的补充验证](#roadmap-offline)所述改动，工作区 172 项通过。下方 166 项和隐藏窗口数据为修复候选阶段记录。
+
+## v1.2.3 预览与温度告警回归
+
+2026-12-29 在 Windows x64 GNU 上使用合成输入。复现基线为 v1.2.2 的代码，不推断反馈者的运行版本、设备端表现或闪烁频率。保留 mirui / mirvm 0.65.0。未读取桌面内容，未启动实机采样、连接物理 HID 或上传产物。
+
+### 预览跳变
+
+1. 基线动态主题 36 帧，RGB 和模拟 HID 重组后解码的外沿 16 像素未发生异常变化。
+2. 在相同 1120×720、100% 缩放下，复用原桌面合成路径。全量刷新时与画布一致，局部刷新时 Mirui 返回预览层矩形 `(0,0,1120,720)`，预期为 `(264,96,320,320)`。动态主题首个局部帧有 751200 像素与目标画布不同，切到内置 Cyber 后首个局部帧有 750988 像素不同。两个主题共享这条错误路径。
+3. 0.65 布局器读取 `Style.layout`。原代码写入独立的 `LayoutStyle`，没有约束预览层。修复后图层使用与绘制端相同的物理像素边界，仅位置或尺寸变化才重新布局。全量刷新清空旧贴图。内置主题与动态主题分别使用真实 Canvas 布局和根视口。
+4. 100%、125%、150%、175%、200% 缩放下逐行比较 Mirui 后端和画布，覆盖重复帧、变更帧、换页、托盘释放恢复、尺寸变化和锁竞争。1401×901 在 125% 下只映射 1120×720 整数逻辑单位，右侧及底部各 1 像素不计入内容区，单独断言与首帧一致。另测 1400×900 调整为 1450×950。
+
+### 温度
+
+| 85 °C 合成输入 | 期望和观察 |
+| --- | --- |
+| 84、85、85 | 无警示 |
+| 再一个 85 | 触发一次，源画面第 0–3 行为 RGB(255,76,44) |
+| 83、83、83 | 保持，不重复触发 |
+| 82、82、82 | 到第三个 82 清除一次 |
+| 高温时全部缺失、关闭告警、时钟回退或采样中断 | 清除旧状态，恢复后重新累计 |
+| 重复时间戳、暂停恢复 | 重复帧不计为新样本，唤醒不继承此前计数 |
+
+未新增 Windows 通知或重复提醒定时器。三次采样和 3 °C 滞回控制显示，恢复后允许新的高温事件，无额外冷却期。连续 6 秒没有新样本视为数据过期。频率按采样时间戳判断，若第三方持续提供新的时间戳但数值冻结，单凭相同数值无法判定传感器故障。
+
+隔离协调器固定时钟并切换温度，核对缓存命中时的触发和清除。设置从 85 调至 87，关闭后读回保留值，再启用并调回 85。退出重启后阈值仍为 85，单个高温样本不会直接触发。组件告警另测自定义量程、华氏显示、输入无效时修正、JSON 往返与缺测。
+
+### 本地结果
+
+- 工作区 166 项通过，编译器零警告，格式与严格 Clippy 检查通过。另有 1 项隐藏窗口测试默认忽略，已独立运行。
+- 优化构建下隐藏窗口运行 96.000 秒，60 个循环，动态主题与内置 Cyber 各 1440 帧。600 次全量绘制、2280 次局部刷新。预览、私有 DIB、外沿与模拟 HID 逐帧检查均通过。告警触发 120 次、清除 120 次。Mock 收到 2880 帧，丢弃 0 帧。
+- 本轮使用 100% 缩放、零旋转的隔离窗口和合成数据，目标节奏 30 帧/秒。实际应用的动态主题目标仍为 10 帧/秒。窗口显隐、物理屏刷新及 USB 时序仍需另行实测。没有依据把桌面复现等同于用户实际设备的现象。
+
+### 离线复测
+
+```powershell
+$env:CARGO_NET_OFFLINE = "true"
+$env:APPDATA = "$PWD/target/isolated-123"
+$env:AIGO_TEST_SHOTS = "$PWD/target/feedback-123"
+New-Item -ItemType Directory -Force $env:APPDATA, $env:AIGO_TEST_SHOTS
+powershell -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --locked
+$env:AIGO_PROBE_CYCLES = "60"
+powershell -ExecutionPolicy Bypass -File .\build.ps1 test -p aigo-ui --release --locked --target-dir target/runtime isolated_windows_preview -- --ignored --nocapture
+```
+
+隐藏窗口测试使用真实的主题渲染、桌面图层和 Mirui 帧缓冲。测试将脏矩形写入独立的 Win32 softbuffer DIB，检查复用缓冲区并调用 `present_with_damage`。每个循环包含 24 帧动态主题和 24 帧内置 Cyber，逐帧比较预览与 RGB、模拟 HID 接收字节与 JPEG、解码后的警示位置以及分主题和告警状态的画面外沿。通过合成时间戳加速温度变化并主动使局部刷新到期。此试验不测可见窗口的 DWM 扫描输出、真实监控精度、视频解码帧率或 LCD 刷新。
+
+## v1.2.2 发布版与 0.65 依赖验证
 
 2026-12-28 至 2026-12-29，基线 `4e5cb11` / v1.1.1。下述结果来自 Windows x64 GNU、rustc 1.101.0 的工作区。v1.2.0 和 v1.2.1 仅在本地打包。v1.2.2 首次公开发布这些改动。下文的候选版数据保留原始测试口径。
 
@@ -289,3 +339,46 @@ python tools/package_local.py
 ## 验收边界
 
 未对真实水冷屏执行探测或推送，未完成热插拔与锁屏组合、睡眠时序、30 FPS 真实 USB 推流、托盘 CPU 或 24 小时稳定性测试。后续应在已验证的正常模式 R360 上固定电源计划、DPI 和媒体，记录完成帧数、排队时间、串流延迟、资源与句柄趋势。刷机模式始终禁止探测。其余实现差距和测试缺口见[路线图](ROADMAP.md)交接表。
+
+<a id="roadmap-offline"></a>
+
+## 2026-12-29 · v1.2.3 候选包之后的工作区验证
+
+本节记录纳入 v1.2.3 正式版的补充改动。使用 Windows x64 GNU、Mirui/Mirvm 0.65.0、锁文件、离线 Cargo 缓存和独立 APPDATA。程序位于 `target/roadmap-build/release`，记录位于 `target/roadmap-check`。原有 v1.2.3 候选包、离线报告和先前专项结果未替换。
+
+| 项目 | 结果与范围 |
+| --- | --- |
+| 工作区 | 172 项通过，0 失败，2 项默认忽略，编译器零警告。忽略项中 NTFS 硬链接已在允许建链的临时目录单独通过。此前已验收的隐藏窗口专项本轮未重跑 |
+| 工具链 | fmt、严格 Clippy、aigo-proto 无默认特性编译、两个 Release 构建通过。GUI 12,677,120 字节，CLI 1,996,800 字节 |
+| 可移植包 | 源 JSON 使用相对背景。导出后移除源文件，导入后移除整个包。GIF 两种颜色均能播放。PNG 和附带模块由独立进程验证。清单遗漏、额外文件、链接、路径越界、伪造长度、重算哈希后的损坏内容、旋转尺寸不合、同名及提交竞态均拒绝，既有文件保留，之后可安装 |
+| 工作室 | 后台扫描识别已安装的布局和伴随模块，未自动激活。覆盖路径、已有布局备份、另存编号、删除后迟到的确认分支通过。2× 合成页面检查两个同名模块的选中状态、暂停标记、错误摘要和翻页。未触发真实系统确认对话框 |
+| MIRVM | 静态检查没有执行首帧 trap。挂载失败保留旧版，连续三次可见失败切换到 JSON 采集掩码和可复用 RGB 缓冲，修复后重试恢复。API v1 的 13 个只读函数经 VM 调用，与相同合成输入下的模型槽逐项一致，包含华氏温度、缺测、时钟与运行时间饱和 |
+| Release 示例 | 从新目录安装示例，单独选择模块并输出 `vm-report.json` 和 `vm-frame.jpg`。入口 main，模块 2,364 字节，1 个模型，13 个带父节点实体，7 个文字组件，掩码 43，320×320 JPEG 17,075 字节。错用 JSON 主题返回失败且保留原图。[SDK](THEME_SDK.md) 的 PowerShell 管道也验证通过 |
+| 传输与视频 | 在第一包后模拟暂停或在第二包模拟断线，均未计为完整帧或回收残帧。分离解码代码后，Release video_probe 在真实 Windows MF 解码合成 H.264，30 FPS、8 秒、3 次跨循环，计划、发送、Mock 接收均为 240 帧，丢弃、重复、帧号偏差均为 0。解码 P95 为 1.125 ms，整帧 P95 为 1.524 ms。此为短回归，不能用于判断持续负载或物理 USB 性能 |
+
+### 复核命令
+
+在新开的 PowerShell 会话进入仓库根目录，以下设置只用于这次验证，结束后关闭该会话。视频样例生成工具要求输出文件尚不存在。硬链接测试需要允许在临时目录创建 NTFS 硬链接。以下命令不启用桌面、实机和联网特性。
+
+```powershell
+$env:CARGO_NET_OFFLINE = "true"
+$env:APPDATA = "$PWD\target\roadmap-isolated"
+$env:AIGO_TEST_SHOTS = "$PWD\target\roadmap-check\shots"
+New-Item -ItemType Directory -Force -Path $env:APPDATA,$env:AIGO_TEST_SHOTS | Out-Null
+cargo fmt --all -- --check
+powershell -ExecutionPolicy Bypass -File .\build.ps1 test --workspace --locked
+powershell -ExecutionPolicy Bypass -File .\build.ps1 test --locked -p aigo-rs --bin aigo-rs rejects_hard_linked_preview -- --ignored
+powershell -ExecutionPolicy Bypass -File .\build.ps1 clippy --workspace --all-targets --locked -- -D warnings
+powershell -ExecutionPolicy Bypass -File .\build.ps1 check --locked -p aigo-proto --no-default-features
+powershell -ExecutionPolicy Bypass -File .\build.ps1 build --release --locked -p aigo-rs -p aigo-cli --target-dir target/roadmap-build
+powershell -ExecutionPolicy Bypass -File .\build.ps1 build --release --locked -p aigo-rs --example video_probe --target-dir target/roadmap-build
+$sample = "target/roadmap-check/markers-" + [guid]::NewGuid().ToString("N") + ".mp4"
+python tools/video_fixture.py $sample
+.\target\roadmap-build\release\examples\video_probe.exe $sample 8 30
+```
+
+### 待实机确认
+
+- 请先确认观察到闪烁的版本与位置。桌面预览、可见窗口合成与物理 LCD 需分开观察。本轮未抓取桌面。
+- 需经同意后在普通工作模式的 R360 上验证真实 USB 写入与重连、锁屏和睡眠组合、温度条及 24 小时混合负载。
+- 真实系统托盘、全局快捷键冲突、多屏混合 DPI、中文输入法组合、原生确认框及 AMD/Intel 读数仍需对应环境。未联网验证更新或触发远程 CI。

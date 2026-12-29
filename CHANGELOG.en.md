@@ -4,6 +4,15 @@
 
 All notable changes to **AIGO-RS** are documented in this file.
 
+## [1.2.3] - 2026-12-29
+
+- Fixed preview patches covering the entire window. Full and partial repaints share pixel bounds after scaling and tray restore. Dynamic previews omit JSON selection outlines.
+- Added live temperature alert controls and persistent thresholds. Missing or stale samples, time reversal and suspension reset the counters. Alerts are visual only.
+- Applied numeric warning colors to metric text and gauge readings. Only unlocked numeric widgets accept thresholds. Invalid edits stay open for correction.
+- Added an opt-in hidden Windows window and mock HID rendering run. Retained mirui / mirvm 0.65.0.
+- Checked portable theme paths, file integrity and previews before installation. Optional modules require explicit selection. Studio now saves edits to the installed layout.
+- Added offline JSON diagnostics via `--mirx-report`. Paused modules fall back to the JSON theme’s telemetry requirements and reuse its render buffer.
+
 ## [1.2.2] - 2026-12-29
 
 This release includes the v1.2.0 and v1.2.1 candidate changes below. Rebuild third-party dynamic themes for the mirui / mirvm 0.65.0 ABI. Automatic update checks are enabled by default and can be disabled under System → Preferences.

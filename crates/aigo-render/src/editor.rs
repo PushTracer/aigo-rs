@@ -518,6 +518,11 @@ impl OsdEditorState {
                 }
             }
             let (new_key, _zh, new_prefix) = METRIC_CATALOG[next_idx];
+            if new_key != cur_key {
+                // Units and scale belong to the previous binding.
+                w.options.range = None;
+                w.options.warn_at = None;
+            }
             match &mut w.kind {
                 WidgetKind::Metric { key, prefix, .. } => {
                     *key = new_key.to_string();
@@ -987,6 +992,14 @@ impl OsdEditorState {
         if w.options.locked {
             return false;
         }
+        if matches!(index, 5 | 6) && !w.kind.supports_range() {
+            return false;
+        }
+        let text = if matches!(index, 5 | 6) {
+            text.trim()
+        } else {
+            text
+        };
         if index < 4 {
             let Ok(value) = text.trim().parse::<i32>() else {
                 return false;

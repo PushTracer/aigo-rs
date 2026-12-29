@@ -34,6 +34,7 @@ pub struct AppConfig {
     /// Ctrl+Alt+<letter> for the three presets, in menu order. Unset by default.
     pub preset_hotkeys: Option<[char; 3]>,
     pub temperature_alert_c: Option<u8>,
+    pub last_temperature_alert_c: u8,
     pub scenes_enabled: bool,
     pub scenes: Vec<SceneRule>,
     pub network_adapter: Option<String>,
@@ -67,6 +68,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             preset_hotkeys: None,
             temperature_alert_c: None,
+            last_temperature_alert_c: 85,
             scenes_enabled: false,
             scenes: vec![],
             network_adapter: None,
@@ -110,6 +112,7 @@ impl AppConfig {
         if cfg
             .temperature_alert_c
             .is_some_and(|t| !(40..=115).contains(&t))
+            || !(40..=115).contains(&cfg.last_temperature_alert_c)
         {
             return Err("invalid temperature threshold".into());
         }

@@ -41,6 +41,8 @@ v1.2.2 要求至少导出一个 compose。热重载先建立候选环境，挂�
 
 - 方向键移动 1 像素，Shift 加方向键移动 10 像素。框选后 Ctrl+G 分组或取消分组。Ctrl+C、V、Z、Y 复制、粘贴、撤销、重做。输入时 Enter 提交，Esc 取消。暂停推送不会改变用户电源意图。
 - 组件的可选 `options` 支持 `group`、`locked`、`variant`、`range`、`smooth` 和 `warn_at`。例如 `{"range":[0,3500],"warn_at":0.9}`，对应编辑器量程 `0,3500` 和阈值 `90`。温度量程以摄氏度设置，显示温标独立。
+- v1.2.3 中，工作室的组件告警只对未锁定的数值组件开放。百分比按当前量程计算，达到阈值立即变色，缺测时不着色。指标文字、仪表弧线、读数和标签使用当前值。平滑只影响几何形状。提交空值可清除告警，重新绑定不同指标会清空旧量程和阈值。
+- 全局温度告警在设置页开启，独立于 JSON 与动态主题。原始画面顶部 4 行为橙红色，随后才执行 JPEG 旋转和编码。显示温标不改变阈值判断。
 - 选中仪表、进度条、曲线或指标，点中间的指标名进行搜索。支持简体、繁体、英文和键名。点击结果或输入后按 Enter 应用首项，Esc 取消。图形组件会过滤不能绘图的键。
 - 图形组件可选 `"smooth":true`，默认为关闭。显示最近最多三个不同时间样本的均值，缺测、时钟倒退、相邻间隔超过 10 秒时断开。告警和数值依旧取当前读数。平滑需要历史记录，关闭后不额外采集。
 - `variant` 为 0 时沿用原样式。圆弧的 1 和 2 对应整环和指针，进度条对应两种分段，趋势对应渐变与双曲线，时钟非零使用模拟表盘。无 SVG 的 Rect 变体 1 为背景圆形遮罩，最多一个。
@@ -50,14 +52,53 @@ v1.2.2 要求至少导出一个 compose。热重载先建立候选环境，挂�
 <svg viewBox="0 0 24 24"><polyline points="1,12 6,12 10,3 14,21 18,12 23,12"/></svg>
 ```
 
-## 离线主题包
+## 离线主题包与运行诊断
+
+v1.2.3 正式版提供 `--package-module` 和 `--mirx-report`。使用发行包时，可跳过构建并将 `$exe` 指向已解压的程序。示例用新建的临时配置目录，避免写入日常主题库。路径按仓库根目录解析。
 
 ```powershell
-.\target\runtime\release\aigo-rs.exe --theme cyber --export-package target\cyber-package
-.\target\runtime\release\aigo-rs.exe --import-package target\cyber-package
+powershell -ExecutionPolicy Bypass -File .\build.ps1 build --release --locked -p aigo-rs --target-dir target\roadmap-build
+$exe = ".\target\roadmap-build\release\aigo-rs.exe"
+$module = ".\themes\mirx\aigo_vm_telemetry.mirx"
+$previous = $env:APPDATA
+$run = Join-Path "$PWD\target" ("sdk-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $run | Out-Null
+try {
+    $env:APPDATA = $run
+    & $exe --theme clock --export-package "$run\portable" --package-module $module | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Export failed" }
+    & $exe --import-package "$run\portable" | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Import failed" }
+    $selected = Get-Item "$run\aigo-rs\themes\*.aigo\modules\*.mirx"
+    if (@($selected).Count -ne 1) { throw "Expected one module" }
+    & $exe --sample-preview --theme $selected.FullName --export-preview "$run\frame.jpg" --mirx-report | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw "Preview failed" }
+} finally {
+    $env:APPDATA = $previous
+}
 ```
 
-导出到不存在的新目录。清单包含版本、最低应用版本、长度和 SHA-256。资源固定为 `assets/background.<扩展名>`，上限 128 MiB。包还包括 `layout.json` 和 `preview.jpg`。导入在临时目录校验、试绘，再安装到主题目录的 `<id>.aigo`。拒绝重名、链接、错配校验值和抓屏。SHA-256 可验证内容一致性，不能证明发布者身份。只打包 JSON 和媒体。动态模块单独交付并由用户选择载入。
+### 目录和安装
+
+- 导出目标必须是新目录。默认仅包含 JSON 主题及其背景。背景的相对路径以源 JSON 所在目录为基准，打包后固定为 `assets/background.<扩展名>`。抓屏背景不可打包。自定义文案、模块字节和媒体元数据会保留，请在分发前自行检查隐私。
+- `manifest.json` 上限 16 KiB，包含格式版本 1、最低应用版本和各文件的相对路径、字节数、SHA-256。校验值用于检查内容一致性，无法证明作者身份。文件预算分别为布局 2 MiB、JPEG 预览 4 MiB、单个背景 128 MiB、可选模块 4 MiB，总计最多 138 MiB，清单单独计量。
+- 目录只接受 `manifest.json`、`layout.json`、`preview.jpg`、`assets/` 和可选的 `modules/theme.mirx`。检查重复项、遗漏、额外文件、链接、哈希、JPEG 解码和旋转后的尺寸。导入在同级临时目录中实际加载背景并试绘 JSON。既有同名 JSON 或目录会阻止安装。提交时禁止替换先到达的目标目录。
+- 工作室将安装结果显示为 `<id>.aigo`。保存覆盖经确认后写入包内的 `layout.json`，有改动时保留 `layout.json.bak`。另存新主题会跳过已被包占用的编号。要再次分享，请从安装的布局重新导出。
+- `--package-module` 仅用于显式附加模块。导入进行静态验证，不挂载、不改活动配置。安装后的文件名取模块内容的 SHA-256，工作室显示 `<id>.aigo.mirx`。点击该条目或像示例中那样单独指定模块才会执行。静态检查通过的模块仍可能在挂载或运行时报错。
+
+### 读取诊断
+
+`--mirx-report` 要求同时提供 `--sample-preview`、`--export-preview` 和 `.mirx` 主题。成功时标准输出是一条 JSON，失败时检查退出码和标准错误。固定样例不访问用户桌面或真实设备。时间取单次渲染的实测值，会随机器负载变化。
+
+| 字段 | 含义 |
+| --- | --- |
+| `schema`、`module_bytes`、`compose` | 报告版本 1、模块长度、选择的入口 |
+| `blueprints`、`models`、`assets` | 静态检查的蓝图、模型及资源数量 |
+| `telemetry_mask`、`nodes`、`texts` | 模块采集掩码、带 Parent 的节点数、文字组件数 |
+| `loads`、`paused` | 本进程成功装载次数和暂停状态。单帧报告只描述成功绘制的模块 |
+| `frame_ms`、`compose_ms`、`encode_ms`、`jpeg_bytes` | 整帧、合成、编码耗时及输出长度，整帧包含子阶段 |
+
+连续三次可观察的运行失败后，主题管理中的对应模块显示“已暂停”。此时回退 JSON 绘制和采集掩码，仍检查文件更新。修复后可以点“热重载”。列表按路径区分同名模块，最近错误和统计随可见预览同步。mirvm 0.65 的响应式 OutOfFuel 限制见文末。
 
 ## 本地媒体与主题
 

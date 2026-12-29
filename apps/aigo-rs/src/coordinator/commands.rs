@@ -82,7 +82,10 @@ pub(super) fn handle_command(
     let slider = matches!(cmd, UiCommand::SetBrightness(_));
     let immediate = matches!(
         cmd,
-        UiCommand::SaveConfig | UiCommand::SetAutoCheckUpdates(_)
+        UiCommand::SaveConfig
+            | UiCommand::SetAutoCheckUpdates(_)
+            | UiCommand::ToggleTemperatureAlert
+            | UiCommand::AdjustTemperatureAlert(_)
     );
     match cmd {
         UiCommand::SetBrightness(val) => {
@@ -363,16 +366,13 @@ pub(super) fn handle_command(
         UiCommand::LoadMirx(path) => match engine.load_mirx_theme(path.clone()) {
             Ok(()) => {
                 commit_manual();
-                let fname = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
+                let fname = crate::package::display_name(&path);
                 if let Ok(mut st) = shared.lock() {
                     st.config.active_mirx_path = Some(path.clone());
                     st.mirx_active_name = Some(fname.clone());
                     st.mirx_error = None;
+                    st.push_log(format!("Loaded .mirx: {fname}"));
                     st.last_save_notice = Some(StudioNotice::Running(fname));
-                    st.push_log(format!("Loaded .mirx: {}", path.display()));
                 }
             }
             Err(e) => {
@@ -387,14 +387,7 @@ pub(super) fn handle_command(
             let _ = files.try_send(catalog::Job::Scan);
             let res = engine.mirx_manager_mut().retry_active();
             if let Ok(mut st) = shared.lock() {
-                st.mirx_active_name = engine.mirx_manager().active().map(|a| {
-                    a.path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-                st.mirx_error = engine.mirx_manager().last_error().map(str::to_string);
+                sync_vm_view(&mut st, engine.mirx_manager());
                 match res {
                     Ok(true) => {
                         st.last_save_notice = Some(StudioNotice::Reloaded);
@@ -742,6 +735,27 @@ pub(super) fn handle_command(
                 st.config.video_fps = clamped;
 
                 st.push_log(format!("已设置视频帧率: {clamped} FPS"));
+            }
+        }
+        UiCommand::ToggleTemperatureAlert => {
+            let mut st = shared.lock().unwrap();
+            st.temperature_hot = None;
+            let cfg = &mut st.config;
+            if let Some(value) = cfg.temperature_alert_c.take() {
+                cfg.last_temperature_alert_c = value;
+            } else {
+                cfg.temperature_alert_c = Some(cfg.last_temperature_alert_c);
+            }
+        }
+        UiCommand::AdjustTemperatureAlert(delta) => {
+            let mut st = shared.lock().unwrap();
+            if let Some(limit) = st.config.temperature_alert_c {
+                let next = limit.saturating_add_signed(delta).clamp(40, 115);
+                if next != limit {
+                    st.temperature_hot = None;
+                    st.config.temperature_alert_c = Some(next);
+                    st.config.last_temperature_alert_c = next;
+                }
             }
         }
         UiCommand::SetScenes(enable) => {

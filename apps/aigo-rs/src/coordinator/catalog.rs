@@ -54,7 +54,12 @@ fn save_new(dir: &Path, theme: &ThemeManifest) -> Result<ThemeManifest, String> 
     for idx in 1..=100_000 {
         let id = format!("custom_{idx}");
         let path = dir.join(format!("{id}.json"));
-        if path.try_exists().map_err(|e| e.to_string())? {
+        if path.try_exists().map_err(|e| e.to_string())?
+            || dir
+                .join(format!("{id}.aigo"))
+                .try_exists()
+                .map_err(|e| e.to_string())?
+        {
             continue;
         }
         let mut saved = theme.clone();
@@ -68,7 +73,13 @@ fn save_new(dir: &Path, theme: &ThemeManifest) -> Result<ThemeManifest, String> 
 
 fn refresh(dir: &Path, manager: &aigo_render::MirxThemeManager, ui: &Mutex<UiSharedState>) {
     let saved = scan_saved_themes(dir);
-    let modules = manager.discover_themes();
+    let mut modules = manager.discover_themes();
+    modules.extend(
+        saved
+            .iter()
+            .filter_map(|(_, path)| crate::package::companion(path)),
+    );
+    modules.sort_by(|a, b| a.name.cmp(&b.name));
     let mut s = ui.lock().unwrap();
     if *s.saved_themes != saved || *s.mirx_themes != modules {
         s.saved_themes = Arc::new(saved);
@@ -101,6 +112,13 @@ pub(super) fn start(
                     StudioNotice::Saved(format!("{name}.json"))
                 }),
                 Job::Save(path, theme, confirmed) => {
+                    let Ok(path) = crate::package::save_target(&dir, &path, &theme.id, confirmed)
+                    else {
+                        let mut s = ui.lock().unwrap();
+                        s.last_save_notice = Some(StudioNotice::FileError);
+                        s.bump();
+                        continue;
+                    };
                     if !confirmed && path.try_exists().unwrap_or(true) {
                         let tx = commands.clone();
                         thread::spawn(move || {
@@ -166,4 +184,56 @@ fn queued_save_scan_and_remove_preserve_backup_and_new_edits() {
         .any(|e| e.file_name().to_string_lossy().starts_with(".removed-")));
     assert!(remove(&dir, dir.join("other.txt")).is_err());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn installed_layout_and_companion_share_one_catalog_entry_per_track() {
+    use std::fs;
+    let base = std::env::temp_dir().join(format!(
+        "aigo-companion-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let dir = base.join("library");
+    let bundle = base.join("portable");
+    fs::create_dir(&base).unwrap();
+    let module = base.join("example.mirx");
+    fs::write(
+        &module,
+        aigo_render::build_demo_telemetry_mirx("test").unwrap(),
+    )
+    .unwrap();
+    let mut theme = preset_cyber_telemetry();
+    theme.id = "custom_1".into();
+    crate::package::export(theme.clone(), &bundle, Some(&module), &base).unwrap();
+    let layout = crate::package::install(&bundle, &dir).unwrap();
+    let flat = dir.join("custom_1.json");
+    assert_eq!(
+        crate::package::save_target(&dir, &flat, &theme.id, false).unwrap(),
+        layout
+    );
+    let ui = Arc::new(Mutex::new(UiSharedState::default()));
+    let (tx, _rx) = mpsc::channel();
+    let (jobs, worker) = start(vec![dir.clone()], ui.clone(), tx);
+    theme.name = "Updated".into();
+    jobs.send(Job::Save(layout.clone(), theme.clone(), true))
+        .unwrap();
+    drop(jobs);
+    worker.join().unwrap();
+    let s = ui.lock().unwrap();
+    assert_eq!(s.saved_themes.len(), 1);
+    assert_eq!(s.mirx_themes.len(), 1);
+    assert_eq!(s.mirx_themes[0].name, "custom_1.aigo");
+    assert!(s.config.active_mirx_path.is_none());
+    assert_eq!(ThemeManifest::load_from_json_file(&layout).unwrap(), theme);
+    assert!(layout.with_file_name("layout.json.bak").is_file());
+    assert!(!flat.exists());
+    assert_eq!(save_new(&dir, &theme).unwrap().id, "custom_2");
+    remove(&dir, layout.clone()).unwrap();
+    assert!(crate::package::save_target(&dir, &layout, &theme.id, true).is_err());
+    assert!(!layout.exists());
+    fs::remove_dir_all(base).unwrap();
 }

@@ -4,7 +4,7 @@
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p><strong>轻量、原生、低延迟的爱国者冰魄 R360 / Byyeetek 水冷屏控制软件（Rust + mirui）</strong></p>
   <p>
-    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.2.2-00dcff?style=flat-square" /></a>
+    <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.2.3-00dcff?style=flat-square" /></a>
     <img alt="Rust" src="https://img.shields.io/badge/rust-tested%201.101.0-orange?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
@@ -19,9 +19,19 @@
   <sub>实机渲染的 320×320 平滑抗锯齿实时监控仪表盘（Segoe UI + <code>mirui 0.65</code> 矢量弧表）</sub>
 </div>
 
-## v1.2.2 · Windows x64
+## 预览与温度告警
 
-[下载 Windows x64 压缩包](https://github.com/PushTracer/aigo-rs/releases/download/v1.2.2/aigo-rs-v1.2.2-windows-x64.zip) · [SHA-256](https://github.com/PushTracer/aigo-rs/releases/download/v1.2.2/aigo-rs-v1.2.2-windows-x64.zip.sha256) · [更新日志](CHANGELOG.md)
+修复桌面局部刷新时预览放大到整窗的问题。此项修复覆盖桌面预览，物理 LCD 是否另有闪烁仍待实机确认。
+
+在 **系统与诊断 → 偏好设置 → 温度告警** 开启，初次默认 85 °C，可在 40–115 °C 调节。每次调整 1 °C，华氏显示时自动换算。CPU 和 GPU 中可用的最高温连续 3 次达到阈值，画面顶部显示橙红条。连续 3 次低于或等于阈值减 3 °C 时清除。数据全部缺失或 6 秒没有新样本时取消指示，显示等待状态。此功能默认关闭，关闭后仍记住阈值，不发送系统通知。
+
+**自由排版 → 组件告警** 控制 JSON 数值组件的颜色。输入量程百分比并按 Enter 应用，留空按 Enter 清除。更换绑定指标会重置该组件的量程和告警。详见[离线验证](docs/VALIDATION_0.65.md)。
+
+便携主题包可附带动态模块。导入时只做静态检查，需在工作室单独选中才会运行。打包与离线诊断命令见[主题 SDK](docs/THEME_SDK.md)。
+
+## v1.2.3 · Windows x64
+
+[下载 Windows x64 压缩包](https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip) · [SHA-256](https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip.sha256) · [更新日志](CHANGELOG.md)
 
 升级前请备份设置和主题，从托盘退出旧版和原版 AIGO.exe。将压缩包完整解压到新目录，运行 `aigo-rs.exe`。
 
@@ -31,13 +41,13 @@
 
 在源码目录运行 `python -B tools/run_offline.py` 可重现离线媒体回归。需有本机依赖缓存、Windows Media Foundation 及带 libx264 的 FFmpeg，支持 Python 的 imageio-ffmpeg。只用合成素材与 Mock HID。
 
-v1.2.2 使用 mirui / mirvm 0.65.0，已重新生成随附的 `.mirx`。旧 ABI 模块须由作者重新构建，JSON 主题仍可使用。[构建、功能说明与基准实测](docs/VALIDATION_0.65.md) · [主题 SDK](docs/THEME_SDK.md)
+v1.2.3 使用 mirui / mirvm 0.65.0，已重新生成随附的 `.mirx`。旧 ABI 模块须由作者重新构建，JSON 主题仍可使用。[构建、功能说明与基准实测](docs/VALIDATION_0.65.md) · [主题 SDK](docs/THEME_SDK.md)
 
 本版优先优化运行性能，支持按处理器能力启用 JPEG 加速、复用预览和编码缓冲、按需绘制和图片、GIF 和视频后台首帧解码。素材库支持分类、翻页、收藏、改显示名、定位和复制入库。工作室支持三语搜索及可选图形平滑。
 
 在「硬件监控 → 传感器来源」中点击首选来源，逐项切换九种只读指标的来源。可用设备编号区分同名 HWiNFO 读数。切换后下次采样生效，来源失效时自动回退。显卡 UUID 的选择仍需重启。
 
-v1.2.1 已用合成 H.264 视频及模拟 HID 验证五档播放。下表的 1088×1088 及 USB 时延来自旧版实机记录，本次未复测真实设备。如需回退，请退出程序，恢复 [v1.1.1](https://github.com/PushTracer/aigo-rs/releases/tag/v1.1.1) 及对应配置和模块。
+v1.2.1 已用合成 H.264 视频及模拟 HID 验证五档播放。下表的 1088×1088 及 USB 时延来自旧版实机记录，本次未复测真实设备。如需回退，请退出程序，恢复 [v1.2.2](https://github.com/PushTracer/aigo-rs/releases/tag/v1.2.2) 及对应配置和模块。
 
 **自动检查更新默认开启**。在「系统与诊断 → 偏好设置 → 软件更新」中关闭后会记住选择，仍可点击「立即检查」。桌面主实例就绪约 30 秒后按需访问 GitHub Releases，成功后 24 小时内不再自动查询，失败按 1 小时、6 小时、24 小时退避。GitHub 可见来源 IP、时间、应用版本和缓存验证标记。请求不发送设备标识、传感器、路径、屏幕或主题内容。仅点击按钮才打开固定发布页，不下载或安装程序，也不操作固件。
 
@@ -47,10 +57,10 @@ v1.2.1 已用合成 H.264 视频及模拟 HID 验证五档播放。下表的 108
 
 原版 AIGO v1.5.6 基于 Electron + Chromium + OpenCV + FFmpeg，为了驱动一块 320×320 水冷屏，整包超过 **500 MB**。**AIGO-RS** 基于开源逆向协议 [byyeetek-aigo-protocol](https://github.com/PushTracer/byyeetek-aigo-protocol)，用纯 Rust + **`mirui 0.65`** + **`mirvm 0.65`** 从零实现轻量原生替代方案：
 
-| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.2.2** |
+| 指标 | 原版 AIGO v1.5.6 | **AIGO-RS v1.2.3** |
 | --- | --- | --- |
 | 技术栈 | Electron 25 + Chromium 114 + Vue | **Rust + `mirui 0.65` + `mirvm 0.65`** |
-| 主程序体积 | **500+ MB** | **`~11.7 MiB`**（`aigo-rs.exe`） |
+| 主程序体积 | **500+ MB** | **`~12.1 MiB`**（`aigo-rs.exe`） |
 | 视频推流帧率（320×320） | 23.08 FPS | **10 / 15 / 20 / 24 / 30 FPS 自选（PTS 实时同步）** |
 | 单帧解码/渲染（1088×1088 MP4） | 隐藏浏览器离屏截图 | **`~9.6 ms` 均值**（原生 Media Foundation + 定点缩放） |
 | 单帧 USB HID 传输 | — | **`~4.5 ms`** |

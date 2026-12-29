@@ -39,6 +39,7 @@ pub struct Coordinator {
 
 struct Services {
     visible: fn() -> bool,
+    snapshot: fn(&TelemetryWorker) -> Arc<TelemetrySnapshot>,
     minute: fn() -> u16,
     foreground: fn() -> Option<String>,
     epoch: fn() -> Option<usize>,
@@ -64,6 +65,7 @@ impl Coordinator {
         );
         let services = Services {
             visible: is_window_visible_now,
+            snapshot: TelemetryWorker::latest_shared,
             minute: local_minute,
             foreground: crate::win_platform::foreground_name,
             epoch: crate::win_platform::interactive_epoch,
@@ -219,7 +221,7 @@ impl Coordinator {
                 let mut last_dev_state = aigo_transport::ConnectionState::Disconnected;
                 let mut hi_timer = HighResTimer::new();
                 let mut next_tick = Instant::now();
-                let mut alert = schedule::Alert::default();
+                let mut alert = aigo_render::TemperatureAlert::default();
                 let mut cached = None;
                 let mut keepalive = Vec::new();
                 let mut rgb_buffer = Vec::new();
@@ -264,6 +266,8 @@ impl Coordinator {
                                     | UiCommand::SaveConfirmed(_, _)
                                     | UiCommand::SaveThemeAsNew
                                     | UiCommand::SetLanguage(_)
+                                    | UiCommand::ToggleTemperatureAlert
+                                    | UiCommand::AdjustTemperatureAlert(_)
                                     | UiCommand::SetTempUnit(_)
                                     | UiCommand::SetSampleRate(_)
                                     | UiCommand::SetSensorSource(_, _)
@@ -405,26 +409,19 @@ impl Coordinator {
                         {
                             let _ = files.try_send(catalog::Job::Scan);
                         }
-                        if let Ok(mut st) = t_shared.lock() {
-                            st.vm_stats = (
-                                engine.mirx_manager().reload_count(),
-                                engine.mirx_manager().text_count(),
-                                engine.mirx_manager().node_count(),
-                            );
-                            st.mirx_active_name = engine.mirx_manager().active().map(|a| {
-                                a.path
-                                    .file_name()
-                                    .unwrap_or_default()
-                                    .to_string_lossy()
-                                    .into_owned()
-                            });
-                            st.mirx_error = engine.mirx_manager().last_error().map(str::to_string);
-                        }
                     }
 
                     let visible = (services.visible)();
                     let mut theme_mask = engine.required_telemetry_mask();
-                    if config.temperature_alert_c.is_some() {
+                    let (unit, limit, displayed_alert) = {
+                        let st = t_shared.lock().unwrap();
+                        (
+                            st.config.temp_unit,
+                            st.config.temperature_alert_c,
+                            st.temperature_hot,
+                        )
+                    };
+                    if limit.is_some() {
                         theme_mask |= TelemetryMask::EXT_SENSORS | TelemetryMask::GPU_NVML;
                     }
                     let asleep = crate::win_platform::system_suspended()
@@ -459,6 +456,12 @@ impl Coordinator {
 
                     if asleep || inactive {
                         cached = None;
+                        if alert.state().is_some() {
+                            alert.suspend((services.snapshot)(&r_tel).timestamp_ms);
+                            let mut st = t_shared.lock().unwrap();
+                            st.temperature_hot = None;
+                            st.bump();
+                        }
                         hi_timer.set_active(false);
                         pending_cmd = cmd_rx.recv_timeout(Duration::from_millis(100)).ok();
                         next_tick = Instant::now();
@@ -469,7 +472,7 @@ impl Coordinator {
                     let need_tel = visible || !theme_mask.is_empty();
                     let need_hist = visible || theme_mask.contains(TelemetryMask::HISTORY);
                     let fetched_snap = if need_tel {
-                        Some(r_tel.latest_shared())
+                        Some((services.snapshot)(&r_tel))
                     } else {
                         None
                     };
@@ -482,12 +485,8 @@ impl Coordinator {
                     if !visible && tel_changed {
                         last_tel_ts = snap_ref.timestamp_ms;
                     }
-                    let unit = t_shared
-                        .lock()
-                        .map(|s| s.config.temp_unit)
-                        .unwrap_or_default();
+                    let hot = alert.sample(snap_ref, limit);
 
-                    let hot = alert.sample(snap_ref, config.temperature_alert_c);
                     engine.set_temperature_warning(hot);
                     let next = schedule::stamp(&engine, snap_ref).map(|key| (key, hot));
                     let fps_elapsed = fps_win_start.elapsed();
@@ -510,8 +509,9 @@ impl Coordinator {
                                 jpeg_buffer = dev.push_jpeg_recycling(jpeg_buffer, current_sec());
                             }
                         }
-                        if visible && tel_changed {
+                        if visible && (tel_changed || displayed_alert != alert.state()) {
                             let mut st = t_shared.lock().unwrap();
+                            st.temperature_hot = alert.state();
                             last_tel_ts = snap_ref.timestamp_ms;
                             st.live_fps = measured_fps;
                             st.sent_fps = sent_fps;
@@ -595,7 +595,14 @@ impl Coordinator {
                                                 st.push_log(notice);
                                             }
                                         }
-                                        if tel_changed || dev_changed {
+                                        let diagnostics_changed =
+                                            sync_vm_view(&mut st, engine.mirx_manager());
+                                        st.temperature_hot = alert.state();
+                                        if tel_changed
+                                            || diagnostics_changed
+                                            || dev_changed
+                                            || displayed_alert != alert.state()
+                                        {
                                             st.bump();
                                         } else {
                                             st.bump_preview();
@@ -738,6 +745,24 @@ struct Commands<'a> {
 }
 mod commands;
 use commands::handle_command;
+/// Publish only changed VM diagnostics along with the associated preview.
+/// The periodic catalogue scan is independent of module execution.
+fn sync_vm_view(st: &mut UiSharedState, vm: &aigo_render::MirxThemeManager) -> bool {
+    let stats = (vm.reload_count(), vm.text_count(), vm.node_count());
+    if st.vm_stats == stats
+        && st.vm_paused == vm.paused()
+        && st.mirx_error.as_deref() == vm.last_error()
+        && st.mirx_active_name.is_some() == vm.active().is_some()
+    {
+        return false;
+    }
+    st.vm_stats = stats;
+    st.vm_paused = vm.paused();
+    st.mirx_error = vm.last_error().map(str::to_owned);
+    st.mirx_active_name = vm.active().map(|m| crate::package::display_name(&m.path));
+    true
+}
+
 fn scan_saved_themes(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -853,6 +878,10 @@ fn isolated_coordinator_scene_shortcuts_shutdown_and_restart() {
     .unwrap();
     config.media_dir = root.join("media");
     config.theme_dir = root.join("themes");
+    static INDEX: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    const TEMP: &[u8] = &[
+        0, 84, 85, 85, 85, 83, 83, 83, 82, 82, 82, 85, 85, 85, 0, 85, 85, 85,
+    ];
     let start = |cfg: AppConfig, backend: MockBackend| {
         let snapshot = TelemetrySnapshot {
             timestamp_ms: 777,
@@ -868,6 +897,13 @@ fn isolated_coordinator_scene_shortcuts_shutdown_and_restart() {
             backend,
             Services {
                 visible: || true,
+                snapshot: |worker| {
+                    let i = INDEX.load(Ordering::Acquire);
+                    let mut s = worker.latest();
+                    s.timestamp_ms += i as u64;
+                    s.gpu_temp_c = (TEMP[i] != 0).then_some(TEMP[i] as f32);
+                    Arc::new(s)
+                },
                 minute: || 5,
                 foreground: || Some("SAMPLE.EXE".into()),
                 epoch: || Some(8),
@@ -900,6 +936,48 @@ fn isolated_coordinator_scene_shortcuts_shutdown_and_restart() {
     assert!(!app.shared.lock().unwrap().editor.can_undo());
     assert_eq!(app.shared.lock().unwrap().config.brightness, 75);
     let tx = app.cmd_tx.clone();
+    // Keep the clock unchanged to exercise the cached-frame path too.
+    tx.send(UiCommand::ToggleTemperatureAlert).unwrap();
+    wait(&|| app.shared.lock().unwrap().config.temperature_alert_c == Some(85));
+    for (i, temp) in TEMP.iter().enumerate().skip(1) {
+        INDEX.store(i, Ordering::Release);
+        wait(&|| app.shared.lock().unwrap().telemetry.timestamp_ms == 777 + i as u64);
+        let st = app.shared.lock().unwrap();
+        let expected = matches!(i, 4..=9 | 13 | 17);
+        assert_eq!(st.temperature_hot, (*temp != 0).then_some(expected));
+        assert_eq!(
+            st.preview_rgb[..320 * 4 * 3]
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 76, 44]),
+            expected,
+            "step {i}"
+        );
+        assert!(st
+            .theme_telemetry_mask
+            .contains(TelemetryMask::EXT_SENSORS | TelemetryMask::GPU_NVML));
+    }
+    tx.send(UiCommand::ToggleTemperatureAlert).unwrap();
+    wait(&|| {
+        let st = app.shared.lock().unwrap();
+        st.config.temperature_alert_c.is_none()
+            && st.temperature_hot.is_none()
+            && st.preview_rgb[..3] != [255, 76, 44]
+    });
+    tx.send(UiCommand::ToggleTemperatureAlert).unwrap();
+    tx.send(UiCommand::AdjustTemperatureAlert(1)).unwrap();
+    tx.send(UiCommand::AdjustTemperatureAlert(1)).unwrap();
+    wait(&|| AppConfig::load(&path).is_ok_and(|cfg| cfg.temperature_alert_c == Some(87)));
+    tx.send(UiCommand::ToggleTemperatureAlert).unwrap();
+    wait(&|| {
+        AppConfig::load(&path).is_ok_and(|cfg| {
+            cfg.temperature_alert_c.is_none() && cfg.last_temperature_alert_c == 87
+        })
+    });
+    tx.send(UiCommand::ToggleTemperatureAlert).unwrap();
+    tx.send(UiCommand::AdjustTemperatureAlert(-2)).unwrap();
+    wait(&|| app.shared.lock().unwrap().config.temperature_alert_c == Some(85));
     tx.send(UiCommand::ApplyMediaItem(root.join("missing.gif")))
         .unwrap();
     wait(&|| app.shared.lock().unwrap().media_notice.is_some());
@@ -932,6 +1010,7 @@ fn isolated_coordinator_scene_shortcuts_shutdown_and_restart() {
     let cfg = AppConfig::load(&path).unwrap();
     assert!(!cfg.scenes_enabled && !cfg.auto_check_updates);
     assert_eq!(cfg.brightness, 50);
+    assert_eq!(cfg.temperature_alert_c, Some(85));
     assert_eq!(
         ThemeManifest::load_from_json_file(&active).unwrap().id,
         "minimal_ring"
@@ -942,6 +1021,11 @@ fn isolated_coordinator_scene_shortcuts_shutdown_and_restart() {
     let mut app = start(cfg, second.clone());
     wait(&|| !second.state.lock().unwrap().received_frames.is_empty());
     assert_eq!(second.state.lock().unwrap().brightness, 50);
+    wait(&|| app.shared.lock().unwrap().temperature_hot == Some(false));
+    assert_eq!(
+        app.shared.lock().unwrap().config.temperature_alert_c,
+        Some(85)
+    );
     assert_eq!(app.shared.lock().unwrap().editor.theme().id, "minimal_ring");
     app.stop();
     assert!(!root.join("update_state.json").exists());

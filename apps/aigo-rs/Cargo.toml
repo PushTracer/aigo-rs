@@ -11,6 +11,7 @@ categories.workspace = true
 description = "AIGO-RS native desktop client (4-thread architecture: mirui UI, telemetry, render + mirvm, HID transport)."
 
 [dependencies]
+image = { workspace = true }
 semver = "1"
 serde = { workspace = true, features = ["std"] }
 aigo-proto = { workspace = true }
@@ -30,4 +31,3 @@ online-test = []
 
 [dev-dependencies]
 gif = { workspace = true }
-image = { workspace = true }

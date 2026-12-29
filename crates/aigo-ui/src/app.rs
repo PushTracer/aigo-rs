@@ -17,6 +17,7 @@ use mirui::prelude::*;
 use mirui::render::texture::{ColorFormat, Texture};
 use mirui::surface::softbuffer::{HostTick, SoftbufferError, SoftbufferHost, SoftbufferSurface};
 use mirui::ui::widgets::{Image, ImageSource};
+use mirui::{ecs::World, ui::Style};
 
 use crate::i18n::UiStrings;
 use crate::state::{AppRoute, UiCommand, UiSharedState};
@@ -359,7 +360,8 @@ impl DesktopPainter {
             if let Some((px, py)) = self.last_preview_pos {
                 let rgb = Arc::clone(&st.preview_rgb);
                 let size = (st.preview_w, st.preview_h);
-                let editor = (st.route == AppRoute::ThemeEditor).then(|| st.editor.clone());
+                let editor = (st.route == AppRoute::ThemeEditor && st.mirx_active_name.is_none())
+                    .then(|| st.editor.clone());
                 self.last_preview_revision = st.preview_revision;
                 drop(st);
                 self.paint_preview(&rgb, size, px, py);
@@ -369,19 +371,20 @@ impl DesktopPainter {
                 self.last_preview_draw = Instant::now();
                 let x = self.sx(px);
                 let y = self.sx(py);
-                let side = self.sw(320);
+                let width = self.sx(px + 320) - x;
+                let height = self.sx(py + 320) - y;
                 if x >= 0
                     && y >= 0
-                    && x + side <= self.phys_w as i32
-                    && y + side <= self.phys_h as i32
+                    && x + width <= self.phys_w as i32
+                    && y + height <= self.phys_h as i32
                 {
-                    let mut pixels = Vec::with_capacity((side * side * 4) as usize);
-                    for line in y..y + side {
+                    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+                    for line in y..y + height {
                         let start = (line as usize * self.phys_w as usize + x as usize) * 4;
-                        pixels.extend_from_slice(&self.rgba[start..start + side as usize * 4]);
+                        pixels.extend_from_slice(&self.rgba[start..start + width as usize * 4]);
                     }
                     self.patch_pos = Some((px, py));
-                    return Some((pixels, side as u16, side as u16));
+                    return Some((pixels, width as u16, height as u16));
                 }
                 self.patch_pos = None;
                 return Some((self.rgba.clone(), self.phys_w, self.phys_h));
@@ -577,7 +580,7 @@ impl DesktopPainter {
         self.fill_rr(x - 16, y - 16, 352, 352, 30.0, [14, 18, 27]);
         self.stroke_rr((x - 16, y - 16, 352, 352), 30.0, [44, 58, 86], 1.5);
         self.fill_rr(x - 6, y - 6, 332, 332, 18.0, [5, 7, 11]);
-        self.stroke_rr((x - 6, y - 6, 332, 332), 18.0, [0, 128, 168], 1.0);
+        self.stroke_rr((x - 6, y - 6, 332, 332), 18.0, BORDER_CARD, 1.0);
         let size = (st.preview_w, st.preview_h);
         self.viewport.sync(st.route, size);
         self.paint_preview(&st.preview_rgb, size, x, y);
@@ -601,11 +604,8 @@ pub fn launch_desktop_app(
     let tick_painter = std::rc::Rc::clone(&painter_rc);
     let click_painter = std::rc::Rc::clone(&painter_rc);
 
-    let img_entity_slot: std::rc::Rc<std::cell::Cell<Option<Entity>>> =
-        std::rc::Rc::new(std::cell::Cell::new(None));
-    let build_slot = std::rc::Rc::clone(&img_entity_slot);
-    let overlay = std::rc::Rc::new(std::cell::Cell::new(None));
-    let init_overlay = overlay.clone();
+    let layers = std::rc::Rc::new(std::cell::Cell::new(None::<Layers>));
+    let build_slot = layers.clone();
 
     SoftbufferHost::new(title, WIN_W, WIN_H).run_with_hooks(
         move |surface: SoftbufferSurface, _waker| {
@@ -625,41 +625,9 @@ pub fn launch_desktop_app(
                 .spawn_root()
                 .bg_color(Color::rgba(BG_BASE[0], BG_BASE[1], BG_BASE[2], 255))
                 .id();
-            let (initial_rgba, tw, th) = painter_rc
-                .borrow_mut()
-                .repaint_if_needed()
-                .unwrap_or_else(|| {
-                    (
-                        vec![255u8; phys_w as usize * phys_h as usize * 4],
-                        phys_w,
-                        phys_h,
-                    )
-                });
-            let tex = Texture::from_vec(initial_rgba, tw, th, ColorFormat::RGBA8888)
-                .expect("valid desktop framebuffer texture");
-            let img_entity = mirui::ui::widgets::builtin::spawn_image(&mut app.world, root);
-            if let Some(img) = app.world.get_mut::<Image>(img_entity) {
-                img.src = ImageSource::from(tex);
-            }
-            app.world.insert(
-                img_entity,
-                LayoutStyle {
-                    position: Position::Absolute,
-                    width: Dimension::Px(Fixed::from_int(log_w as i32)),
-                    height: Dimension::Px(Fixed::from_int(log_h as i32)),
-                    ..LayoutStyle::default()
-                },
-            );
-            build_slot.set(Some(img_entity));
-            let preview = mirui::ui::widgets::builtin::spawn_image(&mut app.world, root);
-            app.world.insert(
-                preview,
-                LayoutStyle {
-                    position: Position::Absolute,
-                    ..Default::default()
-                },
-            );
-            init_overlay.set(Some(preview));
+            let layers = Layers::new(&mut app.world, root);
+            layers.paint(&mut app.world, &mut painter_rc.borrow_mut());
+            build_slot.set(Some(layers));
 
             app.add_plugin(ClickPlugin {
                 painter: click_painter,
@@ -671,15 +639,7 @@ pub fn launch_desktop_app(
             // Release 4K UI buffers completely while hidden in tray or minimized!
             if !is_window_visible() {
                 if tick_painter.borrow_mut().release_backing_for_tray() {
-                    for entity in [img_entity_slot.get(), overlay.get()].into_iter().flatten() {
-                        if let Ok(tiny) =
-                            Texture::from_vec(vec![0, 0, 0, 0], 1, 1, ColorFormat::RGBA8888)
-                        {
-                            if let Some(img) = app.world.get_mut::<Image>(entity) {
-                                img.src = ImageSource::from(tiny);
-                            }
-                        }
-                    }
+                    layers.get().unwrap().release(&mut app.world);
                 }
                 return false;
             }
@@ -688,62 +648,79 @@ pub fn launch_desktop_app(
             let scale = app.backend.scale_factor().to_f32().max(1.0);
             let phys_w = phys_w_u32.clamp(1, u16::MAX as u32) as u16;
             let phys_h = phys_h_u32.clamp(1, u16::MAX as u32) as u16;
-            let size_changed = tick_painter
-                .borrow_mut()
-                .sync_surface(phys_w, phys_h, log_w, log_h, scale);
-
             let mut painter = tick_painter.borrow_mut();
-            if let Some((rgba, tw, th)) = painter.repaint_if_needed() {
-                let Some(preview) = overlay.get() else {
-                    return true;
-                };
-                let Some(full) = img_entity_slot.get() else {
-                    return true;
-                };
-                let entity = if let Some((x, y)) = painter.patch_pos {
-                    app.world.insert(
-                        preview,
-                        LayoutStyle {
-                            position: Position::Absolute,
-                            left: Dimension::Px(Fixed::from_int(x)),
-                            top: Dimension::Px(Fixed::from_int(y)),
-                            width: Dimension::Px(Fixed::from_int(320)),
-                            height: Dimension::Px(Fixed::from_int(320)),
-                            ..Default::default()
-                        },
-                    );
-                    preview
-                } else {
-                    // A route change or full redraw invalidates the previous overlay.
-                    if let Some(img) = app.world.get_mut::<Image>(preview) {
-                        img.src = ImageSource::from(
-                            Texture::from_vec(vec![0; 4], 1, 1, ColorFormat::RGBA8888).unwrap(),
-                        );
-                    }
-                    app.world.mark_subtree_dirty(preview);
-                    if size_changed {
-                        app.world.insert(
-                            full,
-                            LayoutStyle {
-                                position: Position::Absolute,
-                                width: Dimension::Px(Fixed::from_int(log_w as i32)),
-                                height: Dimension::Px(Fixed::from_int(log_h as i32)),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    full
-                };
-                if let Ok(tex) = Texture::from_vec(rgba, tw, th, ColorFormat::RGBA8888) {
-                    if let Some(img) = app.world.get_mut::<Image>(entity) {
-                        img.src = ImageSource::from(tex);
-                    }
-                    app.world.mark_subtree_dirty(entity);
-                }
-            }
+            painter.sync_surface(phys_w, phys_h, log_w, log_h, scale);
+            layers.get().unwrap().paint(&mut app.world, &mut painter);
             true
         },
     )
+}
+
+#[derive(Clone, Copy)]
+struct Layers {
+    full: Entity,
+    preview: Entity,
+}
+
+impl Layers {
+    fn new(world: &mut World, root: Entity) -> Self {
+        let mut spawn = || {
+            let entity = mirui::ui::widgets::builtin::spawn_image(world, root);
+            world.get_mut::<Style>(entity).unwrap().layout = LayoutStyle {
+                position: Position::Absolute,
+                width: Dimension::Px(Fixed::ZERO),
+                height: Dimension::Px(Fixed::ZERO),
+                ..Default::default()
+            };
+            entity
+        };
+        Self {
+            full: spawn(),
+            preview: spawn(),
+        }
+    }
+
+    fn clear(world: &mut World, entity: Entity) {
+        world.get_mut::<Image>(entity).unwrap().src = ImageSource::default();
+        world.invalidate_visual(entity);
+    }
+
+    fn release(self, world: &mut World) {
+        Self::clear(world, self.preview);
+        Self::clear(world, self.full);
+    }
+
+    fn paint(self, world: &mut World, painter: &mut DesktopPainter) {
+        let Some((rgba, w, h)) = painter.repaint_if_needed() else {
+            return;
+        };
+        let (entity, x, y) = if let Some((x, y)) = painter.patch_pos {
+            (self.preview, painter.sx(x), painter.sx(y))
+        } else {
+            Self::clear(world, self.preview);
+            (self.full, 0, 0)
+        };
+        // Mirui 0.65 reads Style.layout. A standalone LayoutStyle leaves the
+        // image stretched over its parent. Match the painter's snapped pixels.
+        let px = |v: i32| Dimension::Px(Fixed::from_int(v) / Fixed::from_f32(painter.scale));
+        let layout = LayoutStyle {
+            position: Position::Absolute,
+            left: px(x),
+            top: px(y),
+            width: px(w.into()),
+            height: px(h.into()),
+            ..Default::default()
+        };
+        let tex =
+            Texture::from_vec(rgba, w, h, ColorFormat::RGBA8888).expect("valid desktop texture");
+        world.get_mut::<Image>(entity).unwrap().src = ImageSource::from(tex);
+        if world.get::<Style>(entity).unwrap().layout != layout {
+            world.get_mut::<Style>(entity).unwrap().layout = layout;
+            world.invalidate(entity);
+        } else {
+            world.invalidate_visual(entity);
+        }
+    }
 }
 
 #[inline]
@@ -945,6 +922,22 @@ mod tests {
         drop(s);
         p.editor_tab = EditorSubTab::Themes;
         test_shot("catalog", &mut p);
+        {
+            let mut s = shared.lock().unwrap();
+            s.mirx_active_name = Some("Module 0.mirx".into());
+            s.config.active_mirx_path = Some("1.mirx".into());
+            Arc::make_mut(&mut s.mirx_themes)[1].name = "Module 0".into();
+            Arc::make_mut(&mut s.saved_themes)[0].1 = "custom_0.aigo/layout.json".into();
+            s.vm_paused = true;
+            s.vm_stats = (12, 15, 48);
+            s.mirx_error = Some("VM trap in reactive callback after model update".into());
+            s.bump();
+        }
+        test_shot("catalog-paused", &mut p);
+        assert!(p
+            .zones
+            .iter()
+            .any(|z| matches!(z.action, HitAction::Send(UiCommand::ReloadMirx))));
         click(&mut p, |a| matches!(a, HitAction::LibraryPage(1, 1)));
         p.repaint_if_needed().unwrap();
         assert!(p.zones.iter().any(|z|matches!(&z.action,HitAction::Send(UiCommand::LoadSavedTheme(path)) if path.ends_with("custom_6.json"))));
@@ -1146,6 +1139,83 @@ mod tests {
     }
 
     #[test]
+    fn temperature_buttons_and_widget_input_do_not_overlap() {
+        use mirui::input::event::input::PhysicalKey;
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Mutex::new(UiSharedState {
+            route: AppRoute::Settings,
+            ..Default::default()
+        }));
+        let mut p = DesktopPainter::new(shared.clone(), tx);
+        p.sync_surface(2240, 1440, 1120, 720, 2.);
+        let click = |p: &mut DesktopPainter, pred: fn(&HitAction) -> bool| {
+            let z = p.zones.iter().find(|z| pred(&z.action)).unwrap();
+            p.handle_click(z.x + z.w / 2, z.y + z.h / 2);
+        };
+        p.repaint_if_needed().unwrap();
+        click(&mut p, |a| {
+            matches!(a, HitAction::Send(UiCommand::ToggleTemperatureAlert))
+        });
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            UiCommand::ToggleTemperatureAlert
+        ));
+        for limit in [40, 85, 115] {
+            let mut s = shared.lock().unwrap();
+            s.config.temperature_alert_c = Some(limit);
+            s.temperature_hot = Some(true);
+            s.config.temp_unit = if limit == 115 {
+                TempUnit::Fahrenheit
+            } else {
+                TempUnit::Celsius
+            };
+            s.bump();
+            drop(s);
+            test_shot(&format!("temperature-{limit}"), &mut p);
+            for delta in [-1, 1] {
+                let z=p.zones.iter().find(|z|matches!(z.action,HitAction::Send(UiCommand::AdjustTemperatureAlert(d)) if d==delta));
+                assert_eq!(
+                    z.is_some(),
+                    (limit != 40 || delta > 0) && (limit != 115 || delta < 0)
+                );
+                if let Some(z) = z {
+                    p.handle_click(z.x + z.w / 2, z.y + z.h / 2);
+                    assert!(
+                        matches!(rx.try_recv().unwrap(),UiCommand::AdjustTemperatureAlert(d) if d==delta)
+                    );
+                }
+            }
+        }
+        let mut s = shared.lock().unwrap();
+        s.route = AppRoute::ThemeEditor;
+        s.editor.select_id(Some("cpu_arc".into()));
+        s.bump();
+        drop(s);
+        p.repaint_if_needed().unwrap();
+        click(&mut p, |a| matches!(a, HitAction::EditField(6)));
+        p.field.as_mut().unwrap().1 = "101".into();
+        p.key(PhysicalKey::Enter, Default::default());
+        assert!(p.field.is_some() && rx.try_recv().is_err());
+        p.field.as_mut().unwrap().1 = "85".into();
+        p.key(PhysicalKey::Enter, Default::default());
+        assert!(matches!(rx.try_recv().unwrap(), UiCommand::ApplyTheme(_)));
+        test_shot("widget-alert", &mut p);
+        let mut s = shared.lock().unwrap();
+        assert_eq!(
+            s.editor.selected_widget().unwrap().options.warn_at,
+            Some(0.85)
+        );
+        s.mirx_active_name = Some("dynamic.mirx".into());
+        s.bump();
+        drop(s);
+        p.repaint_if_needed().unwrap();
+        assert!(!p.zones.iter().any(|z| matches!(
+            z.action,
+            HitAction::EditField(5 | 6) | HitAction::CanvasDrag { .. }
+        )));
+    }
+
+    #[test]
     fn update_controls_at_all_scales() {
         use crate::i18n::Language;
         for language in [Language::ZhCn, Language::ZhTw, Language::EnUs] {
@@ -1199,3 +1269,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod presentation;

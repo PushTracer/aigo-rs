@@ -69,6 +69,25 @@ pub enum WidgetKind {
     },
 }
 
+impl WidgetKind {
+    pub fn supports_range(&self) -> bool {
+        match self {
+            Self::Metric { key, .. }
+            | Self::ProgressBar { key, .. }
+            | Self::ArcGauge { key, .. }
+            | Self::Sparkline { key, .. } => {
+                !matches!(
+                    key.as_str(),
+                    "clock_hm" | "clock_hms" | "date" | "uptime" | "gpu_pstate"
+                ) && aigo_telemetry::METRIC_CATALOG
+                    .iter()
+                    .any(|row| row.0 == key)
+            }
+            _ => false,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }

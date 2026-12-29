@@ -1,6 +1,8 @@
 //! `mirui 0.65` headless rendering pipeline, dual-track JSON OSD themes + editor,
 //! and `mirvm 0.65` `.mirx` dynamic theme host for AIGO-RS.
 
+mod alert;
+pub use alert::TemperatureAlert;
 pub mod editor;
 pub mod mirui_headless;
 pub mod mirx_host;
@@ -49,6 +51,36 @@ mod tests {
             hist.push(s);
         }
         (base, hist)
+    }
+
+    #[test]
+    fn numeric_text_obeys_saved_range_alerts_in_both_units() {
+        let mut editor = OsdEditorState::new(preset_cyber_telemetry());
+        editor.clear_widgets();
+        editor.add_metric_widget("gpu_temp", "GPU ", [0, 210, 255]);
+        assert!(editor.edit_field(5, "50,100"));
+        assert!(editor.edit_field(6, "70"));
+        assert!(!editor.edit_field(6, "NaN"));
+        let saved = serde_json::to_string(editor.theme()).unwrap();
+        let mut theme: ThemeManifest = serde_json::from_str(&saved).unwrap();
+        let mut surface = MiruiHeadlessSurface::new(320, 320);
+        for unit in [TempUnit::Celsius, TempUnit::Fahrenheit] {
+            for t in [Some(84.), Some(85.), Some(86.), None] {
+                let snap = TelemetrySnapshot {
+                    gpu_temp_c: t,
+                    ..Default::default()
+                };
+                let actual = surface.render_theme(&theme, &snap, &[], unit, None);
+                theme.widgets[0].options.warn_at = None;
+                let normal = surface.render_theme(&theme, &snap, &[], unit, None);
+                assert_eq!(actual != normal, t.is_some_and(|t| t >= 85.));
+                theme.widgets[0].options.warn_at = Some(0.7);
+            }
+        }
+        assert!(editor.edit_field(6, ""));
+        assert!(editor.edit_field(4, "clock_hm"));
+        assert!(!editor.edit_field(6, "70"));
+        assert!(!editor.edit_field(5, "0,100"));
     }
 
     #[test]

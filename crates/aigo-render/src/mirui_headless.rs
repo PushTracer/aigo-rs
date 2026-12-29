@@ -28,15 +28,15 @@ impl MiruiHeadlessSurface {
         let mut app = App::headless(width, height);
         let root = app.spawn_root().bg_color(Color::rgba(0, 0, 0, 0)).id();
         let canvas_entity = mirui::ui::widgets::builtin::spawn_canvas(&mut app.world, root);
-        app.world.insert(
-            canvas_entity,
-            LayoutStyle {
-                position: Position::Absolute,
-                width: Dimension::Px(Fixed::from_int(width as i32)),
-                height: Dimension::Px(Fixed::from_int(height as i32)),
-                ..LayoutStyle::default()
-            },
-        );
+        app.world
+            .get_mut::<mirui::ui::Style>(canvas_entity)
+            .unwrap()
+            .layout = LayoutStyle {
+            position: Position::Absolute,
+            width: Dimension::Px(Fixed::from(width)),
+            height: Dimension::Px(Fixed::from(height)),
+            ..Default::default()
+        };
         app.world.mark_subtree_dirty(root);
 
         Self {
@@ -54,9 +54,13 @@ impl MiruiHeadlessSurface {
         self.width = width;
         self.height = height;
         self.app.resize(width, height);
-        if let Some(style) = self.app.world.get_mut::<LayoutStyle>(self.canvas_entity) {
-            style.width = Dimension::Px(Fixed::from_int(width as i32));
-            style.height = Dimension::Px(Fixed::from_int(height as i32));
+        if let Some(style) = self
+            .app
+            .world
+            .get_mut::<mirui::ui::Style>(self.canvas_entity)
+        {
+            style.layout.width = Dimension::Px(Fixed::from_int(width as i32));
+            style.layout.height = Dimension::Px(Fixed::from_int(height as i32));
         }
     }
 
@@ -476,7 +480,7 @@ impl MiruiHeadlessSurface {
                         widget.w,
                         widget.h,
                         px,
-                        *color,
+                        widget.options.tint(widget.options.ratio(snap, key), *color),
                         &widget.font_family,
                         widget.bold,
                         centered,
@@ -515,6 +519,7 @@ impl MiruiHeadlessSurface {
                     key, label, color, ..
                 } => {
                     let val = snap.metric_by_key(key, unit);
+                    let measured = widget.options.ratio(snap, key);
                     let (value_px, label_px, val_y_off, lbl_y_off) = if widget.w >= 200 {
                         (56.0, 18.0, -34, 24)
                     } else {
@@ -531,7 +536,7 @@ impl MiruiHeadlessSurface {
                         widget.w,
                         value_px as u32 + 6,
                         value_px,
-                        [246, 250, 255],
+                        widget.options.tint(measured, [246, 250, 255]),
                         &widget.font_family,
                         widget.bold,
                         true,
@@ -546,7 +551,7 @@ impl MiruiHeadlessSurface {
                         widget.w,
                         label_px as u32 + 6,
                         label_px,
-                        *color,
+                        widget.options.tint(measured, *color),
                         &widget.font_family,
                         false,
                         true,

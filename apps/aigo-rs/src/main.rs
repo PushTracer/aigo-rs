@@ -54,10 +54,16 @@ struct Args {
     /// Use fixed sample data without accessing the desktop, HID or live sensors.
     #[arg(long, requires = "export_preview")]
     sample_preview: bool,
+    /// Print JSON runtime statistics instead of the usual sample preview summary.
+    #[arg(long, requires = "sample_preview")]
+    mirx_report: bool,
 
     /// Export a JSON theme and its background into a new portable directory.
     #[arg(long,conflicts_with_all=["export_preview","headless_demo","import_package"])]
     export_package: Option<PathBuf>,
+    /// Include a separately selected, statically checked .mirx file. Never run it on import.
+    #[arg(long, requires = "export_package")]
+    package_module: Option<PathBuf>,
     /// Verify and install a portable theme directory into the local theme library.
     #[arg(long,conflicts_with_all=["export_preview","headless_demo"])]
     import_package: Option<PathBuf>,
@@ -87,10 +93,18 @@ fn main() {
 
     if let Some(path) = args.export_package {
         let result = resolve_theme(&args.theme).and_then(|(theme, module)| {
-            if module.is_some() {
+            if module.is_some() || args.theme == "capture" {
                 return Err("Only JSON themes can be packaged".into());
             }
-            package::export(theme, &path).map_err(|e| e.to_string())
+            package::export(
+                theme,
+                &path,
+                args.package_module.as_deref(),
+                std::path::Path::new(&args.theme)
+                    .parent()
+                    .unwrap_or(std::path::Path::new(".")),
+            )
+            .map_err(|e| e.to_string())
         });
         if let Err(e) = result {
             eprintln!("Package export failed: {e}");
@@ -113,9 +127,13 @@ fn main() {
         return;
     }
     if let Some(preview_path) = args.export_preview {
-        if let Err(err) =
-            run_export_preview(&args.theme, args.rotate, preview_path, args.sample_preview)
-        {
+        if let Err(err) = run_export_preview(
+            &args.theme,
+            args.rotate,
+            preview_path,
+            args.sample_preview,
+            args.mirx_report,
+        ) {
             eprintln!("ERROR: {err}");
             std::process::exit(1);
         }
@@ -221,11 +239,15 @@ fn run_export_preview(
     rotate: Option<u16>,
     output: PathBuf,
     sample: bool,
+    report: bool,
 ) -> Result<(), String> {
     if !aigo_render::has_system_fonts() {
         return Err("No supported TrueType system font available".into());
     }
     let (theme, mirx_path) = resolve_theme(theme_spec)?;
+    if report && (!sample || mirx_path.is_none()) {
+        return Err("--mirx-report requires a .mirx sample preview".into());
+    }
     if (sample && theme_spec == "capture")
         || matches!(
             theme.background,
@@ -283,6 +305,31 @@ fn run_export_preview(
     aigo_media::storage::replace(&output, &frame.jpeg)
         .map_err(|e| format!("failed to write {}: {e}", output.display()))?;
 
+    if report {
+        let vm = engine.mirx_manager();
+        let active = vm.active().ok_or("no active module")?;
+        println!(
+            "{}",
+            serde_json::json!({
+                "schema":1,
+                "module_bytes":active.raw_bytes.len(),
+                "compose":active.compose_name,
+                "blueprints":active.report.blueprint_count,
+                "models":active.report.model_count,
+                "assets":active.report.bundle_asset_count,
+                "telemetry_mask":vm.telemetry_mask().0,
+                "nodes":vm.node_count(),
+                "texts":vm.text_count(),
+                "loads":vm.reload_count(),
+                "paused":vm.paused(),
+                "frame_ms":frame.render_ms,
+                "compose_ms":frame.compose_ms,
+                "encode_ms":frame.encode_ms,
+                "jpeg_bytes":frame.jpeg.len()
+            })
+        );
+        return Ok(());
+    }
     println!(
         "Exported preview {} ({}x{}, Q={}, {} bytes, render={:.2} ms)",
         output.display(),
@@ -440,5 +487,5 @@ fn sample_preview_never_enters_live_mode() {
         "1"
     ])
     .is_err());
-    assert!(run_export_preview("capture", None, "unused.jpg".into(), true).is_err());
+    assert!(run_export_preview("capture", None, "unused.jpg".into(), true, false).is_err());
 }

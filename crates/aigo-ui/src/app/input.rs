@@ -40,6 +40,7 @@ impl DesktopPainter {
                 }
                 Enter | NumpadEnter => {
                     if let Some((index, value)) = self.field.take() {
+                        let mut invalid = false;
                         self.apply_editor_update(|s| {
                             let binding = s
                                 .editor
@@ -50,13 +51,28 @@ impl DesktopPainter {
                                         && !value.trim().is_empty()
                                 })
                                 .and_then(|w| metrics::results(&value, &w.kind).first().copied());
+                            if matches!(index, 5 | 6) && s.mirx_active_name.is_some() {
+                                return false;
+                            }
                             let changed = s.editor.edit_field(index, binding.unwrap_or(&value));
                             if !changed {
+                                invalid = true;
                                 s.last_save_notice = Some(crate::i18n::StudioNotice::InvalidEdit);
                                 s.bump();
                             }
+                            if changed
+                                && matches!(
+                                    s.last_save_notice,
+                                    Some(crate::i18n::StudioNotice::InvalidEdit)
+                                )
+                            {
+                                s.last_save_notice = None;
+                            }
                             changed
                         });
+                        if invalid && matches!(index, 5 | 6) {
+                            self.field = Some((index, value));
+                        }
                     }
                 }
                 _ => return false,
