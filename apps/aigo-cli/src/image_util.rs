@@ -49,9 +49,9 @@ pub fn generate_test_pattern_rgb(width: u32, height: u32) -> Vec<u8> {
             }
 
             // Corner rotation indicator squares (36x36 inset by 8px)
-            let in_left = x >= 8 && x < 44;
+            let in_left = (8..44).contains(&x);
             let in_right = x >= width - 44 && x < width - 8;
-            let in_top = y >= 8 && y < 44;
+            let in_top = (8..44).contains(&y);
             let in_bottom = y >= height - 44 && y < height - 8;
 
             if in_top && in_left {
@@ -75,7 +75,8 @@ pub fn generate_test_pattern_rgb(width: u32, height: u32) -> Vec<u8> {
     let by0 = (height as i32 - badge_h) / 2;
     for y in by0..by0 + badge_h {
         for x in bx0..bx0 + badge_w {
-            let on_edge = x < bx0 + 2 || x >= bx0 + badge_w - 2 || y < by0 + 2 || y >= by0 + badge_h - 2;
+            let on_edge =
+                x < bx0 + 2 || x >= bx0 + badge_w - 2 || y < by0 + 2 || y >= by0 + badge_h - 2;
             let c = if on_edge {
                 [0x00, 0xD8, 0xFF]
             } else {
@@ -86,16 +87,32 @@ pub fn generate_test_pattern_rgb(width: u32, height: u32) -> Vec<u8> {
     }
 
     // Render bold bitmap text: "AIGO-RS" and "R360 OK"
-    draw_text_centered(&mut rgb, width, height, "AIGO-RS", 128, 4, [0x00, 0xE5, 0xFF]);
-    draw_text_centered(&mut rgb, width, height, "R360 OK", 168, 4, [0xFF, 0xFF, 0xFF]);
+    draw_text_centered(
+        &mut rgb,
+        width,
+        height,
+        "AIGO-RS",
+        128,
+        4,
+        [0x00, 0xE5, 0xFF],
+    );
+    draw_text_centered(
+        &mut rgb,
+        width,
+        height,
+        "R360 OK",
+        168,
+        4,
+        [0xFF, 0xFF, 0xFF],
+    );
 
     rgb
 }
 
 /// Loads an image file, center-crops it to `width:height`, and resizes with Lanczos3 to RGB888.
 pub fn load_and_fit_rgb(path: &Path, width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let img = image::open(path)
-        .map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
+    let img =
+        image::open(path).map_err(|e| format!("Failed to open image {}: {e}", path.display()))?;
     let (src_w, src_h) = (img.width(), img.height());
     let target_ratio = width as f64 / height as f64;
     let src_ratio = src_w as f64 / src_h as f64;
@@ -127,7 +144,11 @@ pub fn rotate_rgb(rgb: &[u8], width: u32, height: u32, degree: u16) -> Result<Ve
         90 => imageops::rotate90(&img),
         180 => imageops::rotate180(&img),
         270 => imageops::rotate270(&img),
-        other => return Err(format!("Unsupported rotation angle {other} (use 0, 90, 180, 270)")),
+        other => {
+            return Err(format!(
+                "Unsupported rotation angle {other} (use 0, 90, 180, 270)"
+            ))
+        }
     };
     Ok(rotated.into_raw())
 }
@@ -239,17 +260,39 @@ fn draw_text_centered(
 /// Minimal 5x7 bitmap font for diagnostic banner text.
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'I' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '6' => [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'I' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b11111,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '0' => [
+            0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
         _ => [0; 7],
     }
 }

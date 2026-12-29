@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-cli"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "aigo-proto",
  "aigo-transport",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-media"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "gif 0.13.3",
  "image",
@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-proto"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-render"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "ab_glyph",
  "aigo-media",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-rs"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "aigo-media",
  "aigo-proto",
@@ -95,13 +95,17 @@ dependencies = [
  "aigo-transport",
  "aigo-ui",
  "clap",
+ "gif 0.13.3",
+ "image",
+ "semver",
+ "serde",
  "serde_json",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "aigo-telemetry"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -110,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "aigo-transport"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "aigo-proto",
  "serde_json",
@@ -119,13 +123,14 @@ dependencies = [
 
 [[package]]
 name = "aigo-ui"
-version = "1.1.1"
+version = "1.2.2"
 dependencies = [
  "aigo-media",
  "aigo-proto",
  "aigo-render",
  "aigo-telemetry",
  "aigo-transport",
+ "image",
  "mirui",
  "serde",
  "serde_json",
@@ -553,7 +558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -587,12 +592,6 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
-
-[[package]]
-name = "foldhash"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "foreign-types"
@@ -693,9 +692,6 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
-dependencies = [
- "foldhash",
-]
 
 [[package]]
 name = "heck"
@@ -933,9 +929,9 @@ dependencies = [
 
 [[package]]
 name = "miril"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dabc07072daabd8329bebf0bc0be4dc21f3005140a866aae8afab541f0d2ceab"
+checksum = "c4176618d4c8eb7e1e6ea3156d1051057661d2ffb71e15cb3b3e7dfb9f7ee1a9"
 dependencies = [
  "mirui-schema",
  "proc-macro2",
@@ -946,9 +942,9 @@ dependencies = [
 
 [[package]]
 name = "mirui"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c952701e7c363faf101da13c92783eab1cafc19a54b6229b2f9f9273ab46c4e"
+checksum = "f1c7e65d91034e3225af255f5a80e9b4ad2bb4454ea344d78f2b12cb6138621a"
 dependencies = [
  "critical-section",
  "hashbrown",
@@ -972,9 +968,9 @@ dependencies = [
 
 [[package]]
 name = "mirui-macros"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d40544ce04f4615fbf4ff588a54c895dbb9e07616323e96c9d4b70a9c7465d20"
+checksum = "104b2a5bbb92713f7239b8f61dff8407ab33d9a86d5531449768e6791ba08354"
 dependencies = [
  "miril",
  "mirui-schema",
@@ -986,15 +982,15 @@ dependencies = [
 
 [[package]]
 name = "mirui-schema"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8005dff95cf7a85f03f0eb5b2740f9f480fe335f6378e16e888ce9a68abdd5aa"
+checksum = "d2a0525c5b8d37aae8b456cbd44593a06fe44d5fabf765684874545d3d693324"
 
 [[package]]
 name = "mirvm"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1fb5a49c63b44b338265d527e1d29b1d513cbbad47822c8214e263c6130711a"
+checksum = "e3000f585afc4388f245d07389b0b43d3644d6e94535cae9f6ad309738ea9610"
 dependencies = [
  "critical-section",
  "libm",
@@ -1005,9 +1001,9 @@ dependencies = [
 
 [[package]]
 name = "mirx"
-version = "0.64.0"
+version = "0.65.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "739a836ac6876e9a09f5a6b1faf904eb51aa3058240018e7996743c4c3c68702"
+checksum = "26e3ad8792d28c9e432a30cf6343afc8b6395e8822ebdfc35ec767a7fddfb2eb"
 dependencies = [
  "ttf-parser",
  "wide",
@@ -1587,7 +1583,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1808,9 +1804,9 @@ dependencies = [
 
 [[package]]
 name = "textflow-rs"
-version = "0.3.5"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d51a5e2a4385fda163fe9fdff1a7e00fc7a2dcc8b586814d2849b2c64df7ff1f"
+checksum = "dc9b03725bdc7e846b22e654a29a0033893b0ccb73bd09e54ae7049efbeef000"
 
 [[package]]
 name = "thiserror"

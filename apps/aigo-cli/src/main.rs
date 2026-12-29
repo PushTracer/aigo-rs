@@ -11,7 +11,7 @@ use aigo_proto::{
     find_device, is_forbidden_bootloader, Command, ControlRequest, Method, AIGO_VID, R360_HEIGHT,
     R360_PID, R360_WIDTH, TLV_MAX_CHUNK_LEN,
 };
-use aigo_transport::{enumerate_aigo_devices, running_aigo_pids, ClientConfig, DeviceClient};
+use aigo_transport::{running_aigo_pids, ClientConfig, DeviceBackend, DeviceClient, WinHidBackend};
 use clap::{Parser, Subcommand, ValueEnum};
 
 use image_util::{
@@ -20,7 +20,11 @@ use image_util::{
 };
 
 #[derive(Parser)]
-#[command(name = "aigo-cli", version, about = "Diagnostic & control CLI for AIGO Bingpo R360 USB LCD")]
+#[command(
+    name = "aigo-cli",
+    version,
+    about = "Diagnostic & control CLI for AIGO Bingpo R360 USB LCD"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -166,11 +170,37 @@ enum Commands {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let result = match cli.command {
-        Commands::List => cmd_list(),
+    if let Err(err) = dispatch(Cli::parse(), WinHidBackend, running_aigo_pids, now_ms) {
+        eprintln!("ERROR: {err}");
+        std::process::exit(1);
+    }
+}
+
+// Both real and offline commands use the same parser, validation and worker.
+// The backend is fixed by the caller, never selected via an environment variable.
+struct Target<B> {
+    backend: B,
+    pid: u16,
+    processes: fn() -> Vec<u32>,
+    clock: fn() -> u64,
+}
+
+fn dispatch(
+    cli: Cli,
+    backend: impl DeviceBackend,
+    processes: fn() -> Vec<u32>,
+    clock: fn() -> u64,
+) -> Result<(), String> {
+    let target = |backend, pid| Target {
+        backend,
+        pid,
+        processes,
+        clock,
+    };
+    match cli.command {
+        Commands::List => cmd_list(&backend, processes()),
         Commands::GenerateTestImage { output, quality } => cmd_generate_test_image(output, quality),
-        Commands::Probe { pid } => cmd_probe(pid),
+        Commands::Probe { pid } => cmd_probe(target(backend, pid)),
         Commands::PushImage {
             path,
             pid,
@@ -179,54 +209,62 @@ fn main() {
             frames,
             interval_ms,
             hold_secs,
-        } => cmd_push_image(path, pid, quality, rotate, frames, interval_ms, hold_secs),
-        Commands::Brightness { level, pid } => cmd_brightness(pid, level),
-        Commands::Rotate { degree, pid } => cmd_rotate(pid, degree),
-        Commands::Timeout { seconds, pid } => cmd_timeout(pid, seconds),
-        Commands::Power { state, pid } => cmd_power(pid, matches!(state, PowerArg::Resume)),
-        Commands::DisplayInSleep { state, pid } => {
-            cmd_display_in_sleep(pid, matches!(state, ToggleArg::On))
+        } => cmd_push_image(
+            path,
+            target(backend, pid),
+            quality,
+            rotate,
+            frames,
+            interval_ms,
+            hold_secs,
+        ),
+        Commands::Brightness { level, pid } => cmd_brightness(target(backend, pid), level),
+        Commands::Rotate { degree, pid } => cmd_rotate(target(backend, pid), degree),
+        Commands::Timeout { seconds, pid } => cmd_timeout(target(backend, pid), seconds),
+        Commands::Power { state, pid } => {
+            cmd_power(target(backend, pid), matches!(state, PowerArg::Resume))
         }
-        Commands::Mode { value, pid } => cmd_mode(pid, value),
+        Commands::DisplayInSleep { state, pid } => {
+            cmd_display_in_sleep(target(backend, pid), matches!(state, ToggleArg::On))
+        }
+        Commands::Mode { value, pid } => cmd_mode(target(backend, pid), value),
         Commands::Raw {
             method,
             command,
             json,
             pid,
-        } => cmd_raw(pid, &method, &command, json.as_deref()),
+        } => cmd_raw(target(backend, pid), &method, &command, json.as_deref()),
         Commands::Bench {
             fps,
             secs,
             quality,
             pid,
-        } => cmd_bench(pid, fps, secs, quality),
-        Commands::Watch { secs, pid } => cmd_watch(pid, secs),
-    };
-
-    if let Err(err) = result {
-        eprintln!("ERROR: {err}");
-        std::process::exit(1);
+        } => cmd_bench(target(backend, pid), fps, secs, quality),
+        Commands::Watch { secs, pid } => cmd_watch(target(backend, pid), secs),
     }
 }
 
-fn connect_client(pid: u16) -> Result<DeviceClient, String> {
-    safety_check_pid(pid)?;
-    warn_if_aigo_running();
-
-    let cfg = ClientConfig {
-        vid: AIGO_VID,
-        pid,
-        ..ClientConfig::default()
-    };
-    let client = DeviceClient::spawn_windows(cfg).map_err(|e| e.to_string())?;
-    let _ = client
-        .wait_ready(Duration::from_secs(5))
-        .map_err(|e| format!("Failed to connect/handshake: {e}"))?;
-    Ok(client)
+impl<B: DeviceBackend> Target<B> {
+    fn spawn(self) -> Result<DeviceClient, String> {
+        safety_check_pid(self.pid)?;
+        warn_if_aigo_running((self.processes)());
+        let cfg = ClientConfig {
+            vid: AIGO_VID,
+            pid: self.pid,
+            ..ClientConfig::default()
+        };
+        DeviceClient::spawn_with_backend(self.backend, cfg).map_err(|e| e.to_string())
+    }
+    fn connect(self) -> Result<DeviceClient, String> {
+        let client = self.spawn()?;
+        let _ = client
+            .wait_ready(Duration::from_secs(5))
+            .map_err(|e| format!("Failed to connect/handshake: {e}"))?;
+        Ok(client)
+    }
 }
 
-fn cmd_list() -> Result<(), String> {
-    let aigo_pids = running_aigo_pids();
+fn cmd_list(backend: &impl DeviceBackend, aigo_pids: Vec<u32>) -> Result<(), String> {
     if !aigo_pids.is_empty() {
         println!(
             "WARNING: AIGO.exe process(es) detected (PIDs: {:?}). If open fails with sharing error, close the main app.",
@@ -234,7 +272,7 @@ fn cmd_list() -> Result<(), String> {
         );
     }
 
-    let devices = enumerate_aigo_devices().map_err(|e| e.to_string())?;
+    let devices = backend.enumerate().map_err(|e| e.to_string())?;
     if devices.is_empty() {
         println!("No Byyeetek / AIGO (VID 0x1D6B) HID devices found.");
         return Ok(());
@@ -281,8 +319,7 @@ fn cmd_generate_test_image(output: PathBuf, quality: u8) -> Result<(), String> {
 
     let rgb = generate_test_pattern_rgb(R360_WIDTH as u32, R360_HEIGHT as u32);
     let (jpeg, used_q) = encode_baseline_jpeg(&rgb, R360_WIDTH, R360_HEIGHT, quality)?;
-    fs::write(&output, &jpeg)
-        .map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
+    fs::write(&output, &jpeg).map_err(|e| format!("Failed to write {}: {e}", output.display()))?;
 
     let blocks = jpeg.len().div_ceil(TLV_MAX_CHUNK_LEN);
     println!(
@@ -297,8 +334,8 @@ fn cmd_generate_test_image(output: PathBuf, quality: u8) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_probe(pid: u16) -> Result<(), String> {
-    let client = connect_client(pid)?;
+fn cmd_probe(target: Target<impl DeviceBackend>) -> Result<(), String> {
+    let client = target.connect()?;
     let info = client.probe_conn().map_err(|e| e.to_string())?;
     let snap = client.status();
     if let Some(dev) = snap.device_info {
@@ -318,7 +355,7 @@ fn cmd_probe(pid: u16) -> Result<(), String> {
 
 fn cmd_push_image(
     path: Option<PathBuf>,
-    pid: u16,
+    target: Target<impl DeviceBackend>,
     quality: u8,
     rotate: u16,
     frames: u32,
@@ -348,7 +385,9 @@ fn cmd_push_image(
         block_count
     );
 
-    let client = connect_client(pid)?;
+    let clock = target.clock;
+    let current_sec = || ((clock() / 1000) % 60) as u8;
+    let client = target.connect()?;
     let rt = client
         .set_realtime_display(true)
         .map_err(|e| e.to_string())?;
@@ -372,7 +411,9 @@ fn cmd_push_image(
     );
 
     if hold_secs > 0 {
-        println!("Holding display alive for {hold_secs}s (worker auto-heartbeat + 1 Hz refresh)...");
+        println!(
+            "Holding display alive for {hold_secs}s (worker auto-heartbeat + 1 Hz refresh)..."
+        );
         for _ in 0..hold_secs {
             thread::sleep(Duration::from_secs(1));
             client.push_jpeg(jpeg.clone(), current_sec());
@@ -390,8 +431,8 @@ fn cmd_push_image(
     Ok(())
 }
 
-fn cmd_brightness(pid: u16, level: u8) -> Result<(), String> {
-    let client = connect_client(pid)?;
+fn cmd_brightness(target: Target<impl DeviceBackend>, level: u8) -> Result<(), String> {
+    let client = target.connect()?;
     let resp = client.set_brightness(level).map_err(|e| e.to_string())?;
     println!(
         "[brightness={}] status={} ack={:?} body={}",
@@ -403,9 +444,9 @@ fn cmd_brightness(pid: u16, level: u8) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_rotate(pid: u16, degree: u16) -> Result<(), String> {
-    let req = ControlRequest::rotate(0, now_ms(), degree).map_err(|e| e.to_string())?;
-    let client = connect_client(pid)?;
+fn cmd_rotate(target: Target<impl DeviceBackend>, degree: u16) -> Result<(), String> {
+    let req = ControlRequest::rotate(0, (target.clock)(), degree).map_err(|e| e.to_string())?;
+    let client = target.connect()?;
     let resp = client.send_request(req).map_err(|e| e.to_string())?;
     println!(
         "[rotate={degree}] status={} ack={:?} body={}",
@@ -416,8 +457,8 @@ fn cmd_rotate(pid: u16, degree: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_timeout(pid: u16, seconds: u32) -> Result<(), String> {
-    let client = connect_client(pid)?;
+fn cmd_timeout(target: Target<impl DeviceBackend>, seconds: u32) -> Result<(), String> {
+    let client = target.connect()?;
     let resp = client.set_timeout(seconds).map_err(|e| e.to_string())?;
     println!(
         "[timeout={seconds}] status={} ack={:?} body={}",
@@ -428,8 +469,8 @@ fn cmd_timeout(pid: u16, seconds: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_power(pid: u16, resume: bool) -> Result<(), String> {
-    let client = connect_client(pid)?;
+fn cmd_power(target: Target<impl DeviceBackend>, resume: bool) -> Result<(), String> {
+    let client = target.connect()?;
     let resp = client.set_power(resume).map_err(|e| e.to_string())?;
     let label = if resume { "resume" } else { "suspend" };
     println!(
@@ -441,8 +482,8 @@ fn cmd_power(pid: u16, resume: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_display_in_sleep(pid: u16, enable: bool) -> Result<(), String> {
-    let client = connect_client(pid)?;
+fn cmd_display_in_sleep(target: Target<impl DeviceBackend>, enable: bool) -> Result<(), String> {
+    let client = target.connect()?;
     let resp = client
         .set_display_in_sleep(enable)
         .map_err(|e| e.to_string())?;
@@ -455,8 +496,8 @@ fn cmd_display_in_sleep(pid: u16, enable: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_mode(pid: u16, mode: u8) -> Result<(), String> {
-    let client = connect_client(pid)?;
+fn cmd_mode(target: Target<impl DeviceBackend>, mode: u8) -> Result<(), String> {
+    let client = target.connect()?;
     let resp = client.set_mode(mode).map_err(|e| e.to_string())?;
     println!(
         "[mode={mode}] status={} ack={:?} body={}",
@@ -467,9 +508,14 @@ fn cmd_mode(pid: u16, mode: u8) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_raw(pid: u16, method_str: &str, cmd_str: &str, json: Option<&str>) -> Result<(), String> {
-    let req = parse_raw(method_str, cmd_str, json)?;
-    let client = connect_client(pid)?;
+fn cmd_raw(
+    target: Target<impl DeviceBackend>,
+    method_str: &str,
+    cmd_str: &str,
+    json: Option<&str>,
+) -> Result<(), String> {
+    let req = parse_raw(method_str, cmd_str, json, (target.clock)())?;
+    let client = target.connect()?;
     let method = req.method;
     let cmd = req.command;
     let resp = client.send_request(req).map_err(|e| e.to_string())?;
@@ -484,18 +530,23 @@ fn cmd_raw(pid: u16, method_str: &str, cmd_str: &str, json: Option<&str>) -> Res
     Ok(())
 }
 
-fn parse_raw(method_str: &str, cmd_str: &str, json: Option<&str>) -> Result<ControlRequest, String> {
+fn parse_raw(
+    method_str: &str,
+    cmd_str: &str,
+    json: Option<&str>,
+    date_ms: u64,
+) -> Result<ControlRequest, String> {
     let method = Method::from_str_name(method_str)
         .ok_or_else(|| format!("Invalid method '{method_str}' (use POST, STATE, or GET)"))?;
-    let cmd = Command::from_str_name(cmd_str)
-        .ok_or_else(|| format!("Unknown command '{cmd_str}'"))?;
+    let cmd =
+        Command::from_str_name(cmd_str).ok_or_else(|| format!("Unknown command '{cmd_str}'"))?;
     let req = match json {
-        Some(body) => ControlRequest::json(method, cmd, 0, now_ms(), body.as_bytes()),
+        Some(body) => ControlRequest::json(method, cmd, 0, date_ms, body.as_bytes()),
         None => ControlRequest {
             method,
             command: cmd,
             seq_number: 0,
-            date_ms: now_ms(),
+            date_ms,
             content_type: None,
             body: Vec::new(),
         },
@@ -504,8 +555,13 @@ fn parse_raw(method_str: &str, cmd_str: &str, json: Option<&str>) -> Result<Cont
     req.checked().map_err(|e| format!("SAFETY BLOCK: {e}"))
 }
 
-fn cmd_bench(pid: u16, fps: u32, secs: u64, quality: u8) -> Result<(), String> {
-    let target_fps = fps.max(1).min(60);
+fn cmd_bench(
+    target: Target<impl DeviceBackend>,
+    fps: u32,
+    secs: u64,
+    quality: u8,
+) -> Result<(), String> {
+    let target_fps = fps.clamp(1, 60);
     let duration = Duration::from_secs(secs.max(1));
     let frame_period = Duration::from_secs_f64(1.0 / target_fps as f64);
 
@@ -528,7 +584,9 @@ fn cmd_bench(pid: u16, fps: u32, secs: u64, quality: u8) -> Result<(), String> {
         duration
     );
 
-    let client = connect_client(pid)?;
+    let clock = target.clock;
+    let current_sec = || ((clock() / 1000) % 60) as u8;
+    let client = target.connect()?;
     let _ = client
         .set_realtime_display(true)
         .map_err(|e| e.to_string())?;
@@ -582,16 +640,9 @@ fn cmd_bench(pid: u16, fps: u32, secs: u64, quality: u8) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_watch(pid: u16, secs: u64) -> Result<(), String> {
-    safety_check_pid(pid)?;
-    warn_if_aigo_running();
-
-    let cfg = ClientConfig {
-        vid: AIGO_VID,
-        pid,
-        ..ClientConfig::default()
-    };
-    let client = DeviceClient::spawn_windows(cfg).map_err(|e| e.to_string())?;
+fn cmd_watch(target: Target<impl DeviceBackend>, secs: u64) -> Result<(), String> {
+    let pid = target.pid;
+    let client = target.spawn()?;
     let start = Instant::now();
     println!("Watching 0x{AIGO_VID:04X}:0x{pid:04X} (unplug/replug to verify auto-reconnect)...");
 
@@ -618,9 +669,7 @@ fn cmd_watch(pid: u16, secs: u64) -> Result<(), String> {
 
 fn safety_check_pid(pid: u16) -> Result<(), String> {
     if is_forbidden_bootloader(AIGO_VID, pid) || pid == 0x6677 {
-        return Err(
-            "SAFETY BLOCK: Refusing to target firmware bootloader PID 0x6677.".to_string(),
-        );
+        return Err("SAFETY BLOCK: Refusing to target firmware bootloader PID 0x6677.".to_string());
     }
     if find_device(AIGO_VID, pid).is_none() {
         return Err(format!("SAFETY BLOCK: unknown PID {pid:04X}"));
@@ -628,8 +677,7 @@ fn safety_check_pid(pid: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn warn_if_aigo_running() {
-    let pids = running_aigo_pids();
+fn warn_if_aigo_running(pids: Vec<u32>) {
     if !pids.is_empty() {
         eprintln!(
             "WARNING: AIGO.exe process(es) detected (PIDs: {:?}). If open fails, exit official AIGO.exe.",
@@ -640,7 +688,10 @@ fn warn_if_aigo_running() {
 
 fn parse_u16_hex_or_dec(s: &str) -> Result<u16, String> {
     let trimmed = s.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u16::from_str_radix(hex, 16).map_err(|e| format!("Invalid hex PID '{s}': {e}"))
     } else {
         trimmed
@@ -661,7 +712,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parsed_cli_dispatch_uses_only_the_injected_device() {
+        let backend = aigo_transport::MockBackend::new();
+        let run = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("aigo-cli").chain(args.iter().copied()))
+                .unwrap();
+            dispatch(cli, backend.clone(), Vec::new, || 61_000)
+        };
+        run(&["list"]).unwrap();
+        for args in [
+            &["probe", "--pid", "0xffff"][..],
+            &["watch", "--pid", "0x6677"],
+            &["rotate", "45"],
+            &["raw", "POST", "brightness", "{}"],
+        ] {
+            assert!(run(args).is_err());
+        }
+        assert!(backend.state.lock().unwrap().received_commands.is_empty());
+        run(&["probe", "--pid", "0x011D"]).unwrap();
+        run(&["brightness", "45"]).unwrap();
+        assert_eq!(backend.state.lock().unwrap().brightness, 45);
+        run(&["rotate", "90"]).unwrap();
+        assert_eq!(backend.state.lock().unwrap().degree, 90);
+        run(&["raw", "POST", "brightness", r#"{"value":31}"#]).unwrap();
+        assert_eq!(backend.state.lock().unwrap().brightness, 31);
+        run(&["push-image", "--frames", "1", "--hold-secs", "0"]).unwrap();
+        let state = backend.state.lock().unwrap();
+        assert_eq!(state.received_frames.len(), 1);
+        assert!(state.received_frames[0].starts_with(&[255, 216]));
+    }
+
+    #[test]
     fn validate_raw_before_connecting() {
+        let parse_raw = |method: &str, command: &str, json: Option<&str>| {
+            super::parse_raw(method, command, json, 1000)
+        };
         assert!(parse_raw("POST", "conn", None).is_ok());
         assert!(parse_raw("STATE", "all", Some(r#"{"heartbeat":1}"#)).is_ok());
         let req = parse_raw("POST", "mode", Some(r#"{ "value" : 255 }"#)).unwrap();
@@ -687,11 +772,4 @@ mod tests {
         assert!(parse_raw("POST", "mode", None).is_err());
         assert!(safety_check_pid(0xffff).is_err());
     }
-}
-
-fn current_sec() -> u8 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_secs() % 60) as u8)
-        .unwrap_or(0)
 }

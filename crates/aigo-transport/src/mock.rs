@@ -285,11 +285,19 @@ mod safety_tests {
         let (mock, client) = ready();
         // After conn, power, heartbeat the next request has sequence 4.
         let mut st = mock.state.lock().unwrap();
-        for response in ["1 200\r\nAckNumber=4\r\n\r\n", "1 400\r\nAckNumber=5\r\n\r\n"] {
-            st.pending_responses.push_back(encode_message_report(response.as_bytes()).unwrap());
+        for response in [
+            "1 200\r\nAckNumber=4\r\n\r\n",
+            "1 400\r\nAckNumber=5\r\n\r\n",
+        ] {
+            st.pending_responses
+                .push_back(encode_message_report(response.as_bytes()).unwrap());
         }
         drop(st);
-        assert!(client.set_brightness(20).unwrap_err().to_string().contains("400"));
+        assert!(client
+            .set_brightness(20)
+            .unwrap_err()
+            .to_string()
+            .contains("400"));
         // The late success for sequence 4 must not satisfy sequence 5 either.
         assert_eq!(client.set_timeout(120).unwrap().ack_number, Some(6));
     }
@@ -313,9 +321,11 @@ mod safety_tests {
     #[test]
     fn rejected_realtime_does_not_send_a_frame() {
         let (mock, client) = ready();
-        mock.state.lock().unwrap().pending_responses.push_back(
-            encode_message_report(b"1 400\r\nAckNumber=5\r\n\r\n").unwrap(),
-        );
+        mock.state
+            .lock()
+            .unwrap()
+            .pending_responses
+            .push_back(encode_message_report(b"1 400\r\nAckNumber=5\r\n\r\n").unwrap());
         client.push_jpeg(vec![1, 2, 3], 0);
         let deadline = Instant::now() + Duration::from_secs(2);
         while client.status().last_error.is_none() && Instant::now() < deadline {
@@ -344,9 +354,32 @@ mod safety_tests {
     }
 
     #[test]
+    fn desired_brightness_offline_is_coalesced() {
+        let (mock, client) = ready();
+        mock.set_connected(false);
+        assert!(client.probe_conn().is_err());
+        for val in 1..=99 {
+            client
+                .request_setting(ControlRequest::brightness(0, 0, val))
+                .unwrap();
+        }
+        assert!(client
+            .request_setting(ControlRequest::power_resume(0, 0))
+            .is_err());
+        mock.set_connected(true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && mock.state.lock().unwrap().brightness != 99 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mock.state.lock().unwrap().brightness, 99);
+    }
+
+    #[test]
     fn reconnect_respects_suspend_and_latest_settings() {
         let (mock, client) = ready();
         client.set_timeout(123).unwrap();
+        client.set_brightness(42).unwrap();
+        client.set_rotate(270).unwrap();
         client.set_display_in_sleep(true).unwrap();
         client.set_realtime_display(true).unwrap();
         client.set_power(false).unwrap();
@@ -356,6 +389,8 @@ mod safety_tests {
         {
             let mut st = mock.state.lock().unwrap();
             st.timeout = 0;
+            st.degree = 0;
+            st.brightness = 100;
             st.display_in_sleep = false;
             st.powered_on = true;
         }
@@ -367,6 +402,7 @@ mod safety_tests {
         assert!(client.status().reconnect_count > 0);
         let st = mock.state.lock().unwrap();
         assert_eq!(st.timeout, 123);
+        assert_eq!((st.brightness, st.degree), (42, 270));
         assert!(st.display_in_sleep);
         assert!(!st.powered_on);
         assert!(!st.realtime_enabled);

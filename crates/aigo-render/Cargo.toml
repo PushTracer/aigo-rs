@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "mirui 0.64 headless rendering pipeline, dual-track JSON OSD themes + editor, and mirvm 0.64 .mirx plugin host."
+description = "mirui 0.65 headless rendering pipeline, dual-track JSON OSD themes + editor, and mirvm 0.65 .mirx plugin host."
 
 [dependencies]
 aigo-telemetry = { workspace = true }

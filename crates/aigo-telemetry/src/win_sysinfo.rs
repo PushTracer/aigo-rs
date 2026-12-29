@@ -5,19 +5,15 @@ use std::ptr::null_mut;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2, MIB_IF_TABLE2,
-};
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
-use windows_sys::Win32::System::ProcessStatus::{
-    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
-};
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD,
     REG_SZ,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::SystemInformation::{
     GetLocalTime, GetSystemInfo, GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
@@ -33,6 +29,7 @@ pub struct WinSysSampler {
     prev_rx: u64,
     prev_tx: u64,
     prev_net_time: Instant,
+    network: Option<String>,
     prev_proc_kernel: u64,
     prev_proc_user: u64,
     prev_proc_wall: Instant,
@@ -48,7 +45,7 @@ impl Default for WinSysSampler {
 impl WinSysSampler {
     pub fn new() -> Self {
         let (idle, kernel, user) = read_system_times();
-        let (rx, tx, _) = read_network_totals();
+        let (rx, tx, _) = read_network_totals(None);
         let (proc_kernel, proc_user) = read_process_times();
         let mut sys_info: SYSTEM_INFO = unsafe { zeroed() };
         unsafe { GetSystemInfo(&mut sys_info) };
@@ -61,6 +58,7 @@ impl WinSysSampler {
             prev_rx: rx,
             prev_tx: tx,
             prev_net_time: now,
+            network: None,
             prev_proc_kernel: proc_kernel,
             prev_proc_user: proc_user,
             prev_proc_wall: now,
@@ -105,8 +103,13 @@ impl WinSysSampler {
         ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
     }
 
+    pub fn select_network(&mut self, network: Option<String>) {
+        self.network = network;
+        (self.prev_rx, self.prev_tx, _) = read_network_totals(self.network.as_deref());
+        self.prev_net_time = Instant::now();
+    }
     pub fn sample_net_kbps(&mut self) -> (f32, f32) {
-        let (rx, tx, _) = read_network_totals();
+        let (rx, tx, _) = read_network_totals(self.network.as_deref());
         let now = Instant::now();
         let dt = now.duration_since(self.prev_net_time).as_secs_f64();
         let d_rx = rx.saturating_sub(self.prev_rx);
@@ -115,7 +118,7 @@ impl WinSysSampler {
         self.prev_tx = tx;
         self.prev_net_time = now;
 
-        if dt <= 0.01 {
+        if dt <= 0.01 || dt > 10.0 {
             return (0.0, 0.0);
         }
         let rx_kbps = (d_rx as f64 / 1024.0 / dt) as f32;
@@ -221,8 +224,13 @@ pub fn read_cpu_current_mhz() -> Option<u32> {
         max_idle_state: u32,
         current_idle_state: u32,
     }
-    type FnCallNtPowerInfo =
-        unsafe extern "system" fn(i32, *const core::ffi::c_void, u32, *mut core::ffi::c_void, u32) -> i32;
+    type FnCallNtPowerInfo = unsafe extern "system" fn(
+        i32,
+        *const core::ffi::c_void,
+        u32,
+        *mut core::ffi::c_void,
+        u32,
+    ) -> i32;
 
     static CALL_NT_POWER_INFO: std::sync::OnceLock<Option<FnCallNtPowerInfo>> =
         std::sync::OnceLock::new();
@@ -258,11 +266,7 @@ pub fn read_cpu_current_mhz() -> Option<u32> {
         .iter()
         .filter(|i| i.current_mhz > 0)
         .fold((0u64, 0u64), |(s, c), i| (s + i.current_mhz as u64, c + 1));
-    if valid > 0 {
-        Some((sum / valid) as u32)
-    } else {
-        None
-    }
+    sum.checked_div(valid).map(|value| value as u32)
 }
 
 /// Returns `(timestamp_ms, "HH:MM", "HH:MM:SS", "YYYY-MM-DD")`.
@@ -333,7 +337,7 @@ pub fn read_static_spec(gpu_name: &str, gpu_driver: &str, gpu_vram_mb: u64) -> S
 
     let (mem_total_mb, _, _, _) = read_memory();
     let (_, disks) = read_disk_usage_pct();
-    let (_, _, adapters) = read_network_totals();
+    let (_, _, adapters) = read_network_totals(None);
 
     SystemSpec {
         cpu_brand: cpu_brand.trim().to_string(),
@@ -389,7 +393,7 @@ fn ft_to_u64(ft: FILETIME) -> u64 {
     ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
 }
 
-fn read_network_totals() -> (u64, u64, Vec<String>) {
+fn read_network_totals(selected: Option<&str>) -> (u64, u64, Vec<String>) {
     let mut table: *mut MIB_IF_TABLE2 = null_mut();
     let status = unsafe { GetIfTable2(&mut table) };
     if status != 0 || table.is_null() {
@@ -408,8 +412,6 @@ fn read_network_totals() -> (u64, u64, Vec<String>) {
             if row.Type == 24 || row.OperStatus != IfOperStatusUp {
                 continue;
             }
-            rx = rx.saturating_add(row.InOctets);
-            tx = tx.saturating_add(row.OutOctets);
 
             let desc_len = row
                 .Description
@@ -418,6 +420,11 @@ fn read_network_totals() -> (u64, u64, Vec<String>) {
                 .unwrap_or(row.Description.len());
             if desc_len > 0 {
                 let name = String::from_utf16_lossy(&row.Description[..desc_len]);
+                if selected.is_some_and(|v| v != name) {
+                    continue;
+                }
+                rx = rx.saturating_add(row.InOctets);
+                tx = tx.saturating_add(row.OutOctets);
                 if !name.to_ascii_lowercase().contains("filter")
                     && !name.to_ascii_lowercase().contains("qos")
                     && !adapters.contains(&name)
@@ -460,7 +467,7 @@ fn reg_read_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
     }
     let u16_len = (data_len as usize) / 2;
     let mut wide = Vec::with_capacity(u16_len);
-    for chunk in buf_bytes[..u16_len * 2].chunks_exact(2) {
+    for chunk in buf_bytes[..u16_len * 2].as_chunks::<2>().0 {
         wide.push(u16::from_le_bytes([chunk[0], chunk[1]]));
     }
     let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());

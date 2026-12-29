@@ -27,7 +27,7 @@ Windows 关机或睡眠后，主板 USB 待机供电（+5VSB）仍给冰魄 R360
 ## 2. 最小化按需采集（`TelemetryMask`）
 
 1. `ThemeManifest::required_telemetry_mask()` 检查 `osd_enabled` 与所有**可见**组件，生成只包含必要采集源的位掩码（`CLOCK`、`CPU_USAGE`、`CPU_FREQ`、`GPU_NVML`、`EXT_SENSORS`、`MEMORY`、`NETWORK`、`DISK`、`UPTIME`、`PROCESS_DIAG`、`HISTORY`）。
-2. 加载 `.mirx` 动态主题时，`RenderEngine::required_telemetry_mask()` 保守返回 `TelemetryMask::ALL`。
+2. 动态主题声明 `AigoTelemetryV1` 时按字段计算掩码，旧主题保守使用 `TelemetryMask::ALL`。
 3. `TelemetryWorker` 在窗口可见时使用 `ALL`，最小化到托盘后使用 `theme_mask`；当掩码为空（如纯视频/图片且关闭 OSD）时在 `Condvar` 上休眠，**0 系统调用轮询**。
 4. 最小化期间 `Coordinator` 跳过 `preview_rgb` 拷贝与 `history` 克隆；恢复窗口时立刻唤醒遥测线程与渲染睡眠。
 5. 进程 CPU%（`TelemetrySnapshot::process_cpu_pct`）基于 Win32 `GetProcessTimes` 并按 `dwNumberOfProcessors` 归一化，口径与任务管理器一致。
@@ -37,10 +37,10 @@ Windows 关机或睡眠后，主板 USB 待机供电（+5VSB）仍给冰魄 R360
 ## 3. 零依赖原生 Media Foundation 视频解码（`crates/aigo-media/src/mf_video.rs`）
 
 - **全局单例 `OnceLock<MfRuntime>`**：进程内仅加载一次 `ole32.dll` / `mfplat.dll` / `mfreadwrite.dll`，按线程调用 `CoInitializeEx(COINIT_MULTITHREADED)`。
-- **禁用音频流 + `MF_LOW_LATENCY`**：大幅降低 1080p/4K MP4 的解码重排缓冲内存。
-- **关键 H.264 Stride 不变量**：H.264 宏块解码器会在第 0 帧触发 `MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED (0x0020)`（例如将 `1080×1080 / stride=4320` 改为 `1088×1088 / stride=4352`）。若不及时刷新媒体类型会导致严重斜切花屏！必须同时监听 `0x0010 | 0x0020` 与第 0 帧刷新，并将可见区域裁剪锁定在初始尺寸 `init_vis_w × init_vis_h`。
+- **文件视频保留重排缓冲**。禁用音频流，关闭 `MF_LOW_LATENCY`，避免 H.264 B 帧时间戳在关键帧处倒退。按样本时长和累计循环时间选帧。
+- **关键 H.264 Stride 不变量**：H.264 宏块解码器会在第 0 帧触发 `MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED (0x0010)`（例如将 `1080×1080 / stride=4320` 改为 `1088×1088 / stride=4352`）。若不及时刷新媒体类型会导致严重斜切花屏！必须同时监听 `0x0010 | 0x0020` 与第 0 帧刷新，并将可见区域裁剪锁定在初始尺寸 `init_vis_w × init_vis_h`。
 - **优先 2D 锁定**：优先调用 `IMF2DBuffer::Lock2D` 获取精确带符号 `pitch` 与顶行 `scanline0`（兼容正序与倒序 DIB）。
-- **PTS 实时同步循环**：以 `playback_start` 与 `first_pts_100ns` 对齐真实时钟，掉队时跳过中间未转换帧（最多 8 帧），超前时复用当前帧，EOF 无缝归零重置，确保 10/15/20/24/30 FPS 均为 **1.0× 实时速度**。
+- **PTS 同步**。以单调时钟对齐首帧，按样本时长决定是否更新。落后时每次最多读取 8 个样本。循环起点累计上一轮末帧的结束时间，跳转耗时不会叠加到时间轴。
 - **定点双线性缩放**：`rot_ccw == 0` 时使用 X 查找表 + 行外提 8 位整数定点双线性（误差 ≤ 1 LSB，单帧约 1 ms）。
 
 ---
@@ -54,7 +54,7 @@ Windows 关机或睡眠后，主板 USB 待机供电（+5VSB）仍给冰魄 R360
 
 ---
 
-## 5. `mirui 0.64` 桌面 UI、4K HiDPI 与内存控制
+## 5. `mirui 0.65` 桌面 UI、4K HiDPI 与内存控制
 
 - **直出 RGBA8888**：`DesktopPainter` 直接按物理像素（如 200% DPI 下的 `2240×1440`）绘制，逻辑坐标处理命中测试，无重复 RGB 缓冲。
 - **托盘内存释放**：隐藏到托盘时 `release_backing_for_tray()` 清空并 `shrink_to_fit()` 4K 缓冲，同时将 `mirui` `Image` 替换为 `1×1` 占位纹理。
@@ -64,15 +64,15 @@ Windows 关机或睡眠后，主板 USB 待机供电（+5VSB）仍给冰魄 R360
 
 ---
 
-## 6. `.mirx` 动态主题沙箱执行引擎（`mirvm 0.64`）
+## 6. `.mirx` 动态主题沙箱执行引擎（`mirvm 0.65`）
 
-`MirxThemeManager`（`crates/aigo-render/src/mirx_host.rs`）提供完整的惰性无头 `mirui` + `mirvm 0.64` 运行时（使用 Track A JSON 时零额外内存）：
+`MirxThemeManager`（`crates/aigo-render/src/mirx_host.rs`）提供完整的惰性无头 `mirui` + `mirvm 0.65` 运行时（使用 Track A JSON 时零额外内存）：
 - **校验与沙箱**：扫描 `themes/mirx` 与 `%APPDATA%\aigo-rs\themes`，通过 `inspect_mirx` + `Module::probe_mirx` + `Module::from_mirx` 三重校验，设置 `MIRX_FUEL_BUDGET = 100_000` 防止死循环；遇到坏包或 VM trap 时记录 `last_error` 并安全回退 Track A JSON。
 - **响应式 `Telemetry` 模型**：自动绑定导出的 `Telemetry` 或 `AigoTelemetry` 模型，每帧通过 `VmRuntime::set_model_field` 同步 `i32` 字段（`cpu_usage`、`cpu_temp`、`cpu_freq`、`gpu_temp`、`gpu_usage`、`gpu_power`、`gpu_freq`、`mem_usage`、`disk_usage`、`uptime_secs`、`clock_hour`、`clock_min`、`clock_sec`、`frame_tick`）。
 - **只读 `"aigo"` `NativeApi`（`version = 1`）**：提供与上述指标对应的严格只读 getter，严禁向脚本暴露风扇/水泵/HID 写入接口。
 - **平滑 TrueType 文字覆盖（禁用位图字）**：`render_frame` 中给所有 `Text` 实体挂载 `NodeOpacity(0)`（保留精确 Flex 布局 `ComputedRect` 与 `Style::text_color`，同时彻底屏蔽 `mirui` 硬编码 `opa: 255` 的像素位图字重影），再由 `ab_glyph`（`draw_text_aa_styled`）叠加平滑抗锯齿 TrueType 文字（水平方向可借用父容器居中，垂直方向仅在单行紧凑卡片内借用父容器高度）。
-- **原地热重载与内置示例**：`poll_hot_reload()` 监测文件 `mtime` 并通过 `app.reload_module` 原地热切换；内置示例 `themes/mirx/aigo_vm_telemetry.mirx` 由 `build_demo_telemetry_mirx` 生成。
-- **对齐枚举编码提醒**：`mirui-schema 0.64` 中 `AlignItems` / `JustifyContent` 的 wire code 为 `FlexStart = 0`、`FlexEnd = 1`、**`Center = 2`**、`Stretch = 3`。
+- **原地热重载与内置示例**：`poll_hot_reload()` 监测文件修改时间和长度，在独立运行时完成验证、挂载与首次 tick 后替换；内置示例 `themes/mirx/aigo_vm_telemetry.mirx` 由 `build_demo_telemetry_mirx` 生成。
+- **对齐枚举编码提醒**：`mirui-schema 0.65` 中 `AlignItems` / `JustifyContent` 的 wire code 为 `FlexStart = 0`、`FlexEnd = 1`、**`Center = 2`**、`Stretch = 3`。
 
 ---
 
@@ -80,3 +80,17 @@ Windows 关机或睡眠后，主板 USB 待机供电（+5VSB）仍给冰魄 R360
 
 - `x86_64-pc-windows-gnu` 构建 `windows_x86_64_gnu` 需要 `dlltool.exe`；`.\build.ps1` 会自动编译零下载垫片 `tools/dlltool_shim.rs`。
 - 若本机 WinGet 安装的 `MartinStorsjo.LLVM-MinGW.UCRT` 出现在 `PATH` 中，其 `clang/lld` 封装会找不到 `-lgcc` / `-lgcc_eh`；`.\build.ps1` 会自动从当前进程 `PATH` 中过滤 `*LLVM-MinGW*`，回退到 Rust 自带 GNU 链接器。
+
+
+## v1.2.2 与 mirui / mirvm 0.65
+
+请同步阅读[实测与开发记录](VALIDATION_0.65.md)和[主题 SDK](THEME_SDK.md)。UI 页面、输入、控件和画布位于 `aigo-ui/src/app/`。协调器的命令、调度、配置写入和素材索引位于 `apps/aigo-rs/src/coordinator/`。调度器根据可见组件计算静态、分钟、秒或遥测样本标记。只有标记变化才重新合成，动态资源仍跟随播放节奏。设备保活沿用既有推送频率。长时间等待和文件操作不得持有 UI 锁。
+
+WinHTTP 更新任务独立运行。关闭自动检查、睡眠、退出均使过期的自动结果失效。消息窗口负责注销全局快捷键。显卡驱动接口仅查询，ADLX 与 IGCL 在遥测线程创建和释放，禁止跨线程传递厂商指针。
+
+### 运行性能与并发边界
+
+- `render_reusing` 只接受独占的 RGB、JPEG 缓冲。桌面使用 Arc 快照，绘制前释放锁。上一帧仍被引用时换新缓冲。设备只在整帧最后一次同步写返回后回收 JPEG。保留的空闲槽上限 512 KiB。
+- `text_render` 按字体、字形、字号、横向子像素位置和模拟粗体缓存 TrueType 覆盖值。每线程最多 2048 项、覆盖数据 2 MiB，另计索引开销。托盘释放 UI 线程缓存。
+- `pacing.rs` 使用绝对帧期限和可由命令唤醒的等待。高频内容启用 1 ms 定时精度，等待末段不自旋。空遥测掩码通过条件变量阻塞。VM 元数据检查间隔至少 250 ms，手动重载即时执行。
+- `catalog.rs` 串行处理主题目录扫描、显式保存和删除。后台解码器只保留最新的待处理图片、GIF 或视频请求，按修订号提交。MF 在后台准备首帧，随后交由渲染线程独占播放。媒体索引任务与显示任务互不等待。

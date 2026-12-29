@@ -28,37 +28,47 @@ pub struct DataFrameTlvPacket<'a> {
 /// - `[8]`      `media_type` (`0x01` for realtime JPEG frame)
 /// - `[9..24]`  15 zero reserved bytes
 /// - `[24..]`   JPEG chunk bytes (up to 1000 bytes), zero-padded to 1024
-pub fn encode_tlv_packets(
+pub fn iter_tlv_packets(
     jpeg: &[u8],
     seq_sec: u8,
     media_type: u8,
-) -> Result<Vec<[u8; HID_PAYLOAD_LEN]>, ProtoError> {
+) -> Result<impl ExactSizeIterator<Item = [u8; HID_PAYLOAD_LEN]> + '_, ProtoError> {
     if jpeg.is_empty() {
         return Err(ProtoError::EmptyImage);
     }
 
     let total_blocks_usize = jpeg.len().div_ceil(TLV_MAX_CHUNK_LEN);
-    let total_blocks = u16::try_from(total_blocks_usize).map_err(|_| ProtoError::PayloadTooLarge {
-        size: jpeg.len(),
-        max: u16::MAX as usize * TLV_MAX_CHUNK_LEN,
-    })?;
+    let total_blocks =
+        u16::try_from(total_blocks_usize).map_err(|_| ProtoError::PayloadTooLarge {
+            size: jpeg.len(),
+            max: u16::MAX as usize * TLV_MAX_CHUNK_LEN,
+        })?;
 
-    let mut packets = Vec::with_capacity(total_blocks_usize);
-    for (block_index, chunk) in jpeg.chunks(TLV_MAX_CHUNK_LEN).enumerate() {
-        let mut pkt = [0u8; HID_PAYLOAD_LEN];
-        let tlv_len = (TLV_VALUE_HEADER_LEN + chunk.len()) as u16;
-        pkt[0] = TLV_TAG;
-        pkt[1..3].copy_from_slice(&tlv_len.to_be_bytes());
-        pkt[3] = seq_sec;
-        pkt[4..6].copy_from_slice(&total_blocks.to_be_bytes());
-        pkt[6..8].copy_from_slice(&(block_index as u16).to_be_bytes());
-        pkt[8] = media_type;
-        // bytes [9..24] remain 0x00 (reserved)
-        pkt[TLV_HEADER_LEN..TLV_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
-        packets.push(pkt);
-    }
+    Ok(jpeg
+        .chunks(TLV_MAX_CHUNK_LEN)
+        .enumerate()
+        .map(move |(block_index, chunk)| {
+            let mut pkt = [0u8; HID_PAYLOAD_LEN];
+            let tlv_len = (TLV_VALUE_HEADER_LEN + chunk.len()) as u16;
+            pkt[0] = TLV_TAG;
+            pkt[1..3].copy_from_slice(&tlv_len.to_be_bytes());
+            pkt[3] = seq_sec;
+            pkt[4..6].copy_from_slice(&total_blocks.to_be_bytes());
+            pkt[6..8].copy_from_slice(&(block_index as u16).to_be_bytes());
+            pkt[8] = media_type;
+            // bytes [9..24] remain 0x00 (reserved)
+            pkt[TLV_HEADER_LEN..TLV_HEADER_LEN + chunk.len()].copy_from_slice(chunk);
+            pkt
+        }))
+}
 
-    Ok(packets)
+/// Compatibility helper for callers requiring ownership of the entire sequence.
+pub fn encode_tlv_packets(
+    jpeg: &[u8],
+    seq_sec: u8,
+    media_type: u8,
+) -> Result<Vec<[u8; HID_PAYLOAD_LEN]>, ProtoError> {
+    Ok(iter_tlv_packets(jpeg, seq_sec, media_type)?.collect())
 }
 
 /// Parses a single `DataFrameTLV` packet slice (typically 1024 bytes).

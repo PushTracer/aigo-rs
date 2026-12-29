@@ -31,7 +31,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -40,11 +41,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetClassLongPtrW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage,
     GCLP_HICON, GCLP_HICONSM, GWLP_WNDPROC, ICON_BIG, ICON_SMALL, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR,
-    MF_SEPARATOR, MF_STRING, MSG, SC_MINIMIZE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETICON, WM_SYSCOMMAND, WM_USER, WM_WTSSESSION_CHANGE, WNDCLASSW, WNDPROC,
+    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MSG, SC_MINIMIZE, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_SETICON, WM_SYSCOMMAND, WM_USER, WM_WTSSESSION_CHANGE, WNDCLASSW, WNDPROC,
 };
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -74,6 +74,17 @@ static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 static SESSION_SLEEP_ON_LOCK: AtomicBool = AtomicBool::new(true);
 static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 static FORCE_QUIT: AtomicBool = AtomicBool::new(false);
+static SESSION_EPOCH: AtomicUsize = AtomicUsize::new(0);
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const WM_READD_TRAY: u32 = WM_USER + 102;
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+static SLEEP_EPOCH: AtomicUsize = AtomicUsize::new(0);
+pub fn sleep_epoch() -> usize {
+    SLEEP_EPOCH.load(Ordering::Acquire)
+}
+pub fn session_locked() -> bool {
+    SESSION_LOCKED.load(Ordering::Acquire)
+}
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static ORIG_WNDPROC: AtomicUsize = AtomicUsize::new(0);
 
@@ -90,6 +101,8 @@ fn trigger_sync_suspend() {
     if SUSPENDED_GUARD.swap(true, Ordering::SeqCst) {
         return;
     }
+    SLEEP_EPOCH.fetch_add(1, Ordering::AcqRel);
+    SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
     let cb = POWER_SUSPEND_CB.lock().ok().and_then(|g| g.clone());
     if let Some(f) = cb {
         f();
@@ -291,8 +304,22 @@ pub fn attach_main_window_on_ui_thread(start_minimized: bool, minimize_to_tray: 
         let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
         let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
 
-        let big_icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, big_w, big_h, LR_DEFAULTCOLOR);
-        let sm_icon = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, sm_w, sm_h, LR_DEFAULTCOLOR);
+        let big_icon = LoadImageW(
+            hinst,
+            std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            big_w,
+            big_h,
+            LR_DEFAULTCOLOR,
+        );
+        let sm_icon = LoadImageW(
+            hinst,
+            std::ptr::without_provenance::<u16>(1),
+            IMAGE_ICON,
+            sm_w,
+            sm_h,
+            LR_DEFAULTCOLOR,
+        );
 
         if !big_icon.is_null() {
             SendMessageW(found, WM_SETICON, ICON_BIG as WPARAM, big_icon as LPARAM);
@@ -313,7 +340,7 @@ pub fn attach_main_window_on_ui_thread(start_minimized: bool, minimize_to_tray: 
             ORIG_WNDPROC.store(prev as usize, Ordering::Relaxed);
         }
 
-        if start_minimized {
+        if start_minimized && tray_available() {
             ShowWindow(found, SW_HIDE);
         }
     }
@@ -358,13 +385,17 @@ unsafe extern "system" fn main_window_subclass_proc(
             return 1;
         }
     }
-    if msg == WM_CLOSE && MINIMIZE_TO_TRAY.load(Ordering::Relaxed) && !FORCE_QUIT.load(Ordering::Relaxed)
+    if msg == WM_CLOSE
+        && tray_available()
+        && MINIMIZE_TO_TRAY.load(Ordering::Relaxed)
+        && !FORCE_QUIT.load(Ordering::Relaxed)
     {
         ShowWindow(hwnd, SW_HIDE);
         return 0;
     }
     if msg == WM_SYSCOMMAND
         && ((wparam & 0xFFF0) == SC_MINIMIZE as usize)
+        && tray_available()
         && MINIMIZE_TO_TRAY.load(Ordering::Relaxed)
     {
         ShowWindow(hwnd, SW_HIDE);
@@ -415,7 +446,12 @@ pub struct PlatformSessionHost {
 }
 
 impl PlatformSessionHost {
-    pub fn spawn(cmd_tx: mpsc::Sender<UiCommand>, sleep_on_lock: bool) -> Self {
+    pub fn spawn(
+        cmd_tx: mpsc::Sender<UiCommand>,
+        sleep_on_lock: bool,
+        hotkeys: Option<[char; 3]>,
+        shared: Arc<Mutex<aigo_ui::UiSharedState>>,
+    ) -> Self {
         SESSION_SLEEP_ON_LOCK.store(sleep_on_lock, Ordering::Relaxed);
         if let Ok(mut g) = SESSION_CMD_TX.lock() {
             *g = Some(cmd_tx);
@@ -462,8 +498,15 @@ impl PlatformSessionHost {
 
                 let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
                 let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
-                let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON =
-                    LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, sm_w, sm_h, LR_DEFAULTCOLOR);
+                let mut hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON = LoadImageW(
+                    hinst,
+                    std::ptr::without_provenance::<u16>(1),
+                    IMAGE_ICON,
+                    sm_w,
+                    sm_h,
+                    LR_DEFAULTCOLOR,
+                );
+                let owned_icon = !hicon.is_null();
                 if hicon.is_null() {
                     hicon = LoadIconW(null_mut(), IDI_APPLICATION);
                 }
@@ -475,20 +518,78 @@ impl PlatformSessionHost {
                 nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
                 nid.uCallbackMessage = WM_TRAY_ICON;
                 nid.hIcon = hicon;
-                let tip: Vec<u16> = "AIGO-RS - 冰魄 R360 水冷屏控制台\0".encode_utf16().collect();
+                let tip: Vec<u16> = "AIGO-RS - 冰魄 R360 水冷屏控制台\0"
+                    .encode_utf16()
+                    .collect();
                 let copy_len = tip.len().min(nid.szTip.len());
                 nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
-                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+                TASKBAR_CREATED.store(
+                    RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")),
+                    Ordering::Release,
+                );
+                let update_tray = || {
+                    let ok = ensure_icon(|operation| Shell_NotifyIconW(operation, &nid) != 0);
+                    TRAY_HWND.store(if ok { hwnd as usize } else { 0 }, Ordering::Release);
+                    if !ok {
+                        if let Ok(mut ui) = shared.lock() {
+                            let reason = match ui.config.language {
+                                aigo_ui::Language::ZhCn => "托盘不可用",
+                                aigo_ui::Language::ZhTw => "系統匣無法使用",
+                                aigo_ui::Language::EnUs => "Tray unavailable",
+                            };
+                            ui.push_log(reason);
+                        }
+                    }
+                    ok
+                };
+                update_tray();
 
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+                };
+                let active = Hotkeys::register(hotkeys, |id, key| {
+                    let ok =
+                        RegisterHotKey(hwnd, id, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, key as u32)
+                            != 0;
+                    if !ok {
+                        if let Ok(mut ui) = shared.lock() {
+                            let reason = match ui.config.language {
+                                aigo_ui::Language::ZhCn => "热键冲突",
+                                aigo_ui::Language::ZhTw => "快速鍵衝突",
+                                aigo_ui::Language::EnUs => "Shortcut unavailable",
+                            };
+                            ui.push_log(format!("{reason} · Ctrl+Alt+{key}"));
+                        }
+                    }
+                    ok
+                });
+                ACTIVE_HOTKEYS.set(active);
                 let _ = ready_tx.send(hwnd as usize);
 
                 let mut msg: MSG = zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.hwnd == hwnd && msg.message == WM_READD_TRAY {
+                        if recover_window(
+                            update_tray(),
+                            interactive_epoch(),
+                            is_main_window_visible(),
+                        ) {
+                            restore_main_window();
+                        }
+                        continue;
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                unregister_hotkeys(hwnd);
+                TRAY_HWND.store(0, Ordering::Release);
+                TASKBAR_CREATED.store(0, Ordering::Release);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                if owned_icon {
+                    windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(hicon);
+                }
                 let _ = WTSUnRegisterSessionNotification(hwnd);
             })
             .ok();
@@ -514,19 +615,60 @@ impl Drop for PlatformSessionHost {
     }
 }
 
+static MENU_LANGUAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_language(language: aigo_ui::Language) {
+    MENU_LANGUAGE.store(
+        match language {
+            aigo_ui::Language::ZhCn => 0,
+            aigo_ui::Language::ZhTw => 1,
+            aigo_ui::Language::EnUs => 2,
+        },
+        Ordering::Release,
+    );
+}
 unsafe fn show_tray_context_menu(hwnd: HWND) {
+    let Some(epoch) = interactive_epoch() else {
+        return;
+    };
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
     }
-    let show_w: Vec<u16> = "显示主界面\0".encode_utf16().collect();
-    let wake_w: Vec<u16> = "唤醒冷头屏\0".encode_utf16().collect();
-    let sleep_w: Vec<u16> = "休眠息屏\0".encode_utf16().collect();
-    let exit_w: Vec<u16> = "退出 AIGO-RS\0".encode_utf16().collect();
-
+    let items = match MENU_LANGUAGE.load(Ordering::Acquire) {
+        2 => [
+            "Show window",
+            "Wake display",
+            "Sleep display",
+            "Exit AIGO-RS",
+            "Brightness",
+        ],
+        1 => ["顯示主視窗", "喚醒螢幕", "關閉螢幕", "退出 AIGO-RS", "亮度"],
+        _ => [
+            "显示主界面",
+            "唤醒冷头屏",
+            "休眠息屏",
+            "退出 AIGO-RS",
+            "亮度",
+        ],
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let [show_w, wake_w, sleep_w, exit_w] = [items[0], items[1], items[2], items[3]].map(wide);
+    let levels = [25, 50, 100].map(|v| wide(&format!("{} {v}%", items[4])));
     AppendMenuW(menu, MF_STRING, MENU_SHOW, show_w.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_WAKE, wake_w.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_SLEEP, sleep_w.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    use windows_sys::core::w;
+    for (id, title) in [
+        (1010, w!("Cyber")),
+        (1011, w!("Minimal")),
+        (1012, w!("Clock")),
+        (1020, levels[0].as_ptr()),
+        (1021, levels[1].as_ptr()),
+        (1022, levels[2].as_ptr()),
+    ] {
+        AppendMenuW(menu, MF_STRING, id, title);
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, MENU_EXIT, exit_w.as_ptr());
 
@@ -544,24 +686,13 @@ unsafe fn show_tray_context_menu(hwnd: HWND) {
     );
     DestroyMenu(menu);
 
+    if interactive_epoch() != Some(epoch) {
+        return;
+    }
     match cmd as usize {
         MENU_SHOW => restore_main_window(),
-        MENU_WAKE => {
-            if let Ok(g) = SESSION_CMD_TX.lock() {
-                if let Some(ref tx) = *g {
-                    let _ = tx.send(UiCommand::SetPower(true));
-                }
-            }
-        }
-        MENU_SLEEP => {
-            if let Ok(g) = SESSION_CMD_TX.lock() {
-                if let Some(ref tx) = *g {
-                    let _ = tx.send(UiCommand::SetPower(false));
-                }
-            }
-        }
         MENU_EXIT => request_force_quit(),
-        _ => {}
+        id => queue_shortcut(epoch, id),
     }
 }
 
@@ -571,12 +702,30 @@ unsafe extern "system" fn session_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Acquire) {
+        PostMessageW(hwnd, WM_READD_TRAY, 0, 0);
+        return 0;
+    }
     match msg {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_HOTKEY => {
+            if let (Some(epoch), Some(menu_id)) = (
+                interactive_epoch(),
+                ACTIVE_HOTKEYS.get().menu_id(wparam, lparam),
+            ) {
+                queue_shortcut(epoch, menu_id);
+            }
+            0
+        }
         WM_SHOW_MAIN_WINDOW => {
-            restore_main_window();
+            if interactive_epoch().is_some() {
+                restore_main_window();
+            }
             0
         }
         WM_TRAY_ICON => {
+            if interactive_epoch().is_none() {
+                return 0;
+            }
             let ev = (lparam as u32) & 0xFFFF;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                 restore_main_window();
@@ -595,10 +744,15 @@ unsafe extern "system" fn session_wnd_proc(
         WM_WTSSESSION_CHANGE => {
             if matches!(wparam, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) {
                 let locked = wparam == WTS_SESSION_LOCK;
-                if SESSION_LOCKED.swap(locked, Ordering::SeqCst) != locked
-                    && SESSION_SLEEP_ON_LOCK.load(Ordering::Relaxed)
-                {
-                    sync_session_power();
+                if SESSION_LOCKED.swap(locked, Ordering::SeqCst) != locked {
+                    if locked {
+                        SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    } else if !tray_available() {
+                        PostMessageW(hwnd, WM_READD_TRAY, 0, 0);
+                    }
+                    if SESSION_SLEEP_ON_LOCK.load(Ordering::Relaxed) {
+                        sync_session_power();
+                    }
                 }
             }
             0
@@ -608,14 +762,19 @@ unsafe extern "system" fn session_wnd_proc(
                 trigger_sync_suspend();
             } else if wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND {
                 resume_system();
+                if !tray_available() {
+                    PostMessageW(hwnd, WM_READD_TRAY, 0, 0);
+                }
             }
             1
         }
         WM_CLOSE => {
+            unregister_hotkeys(hwnd);
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            unregister_hotkeys(hwnd);
             PostQuitMessage(0);
             0
         }
@@ -710,8 +869,7 @@ fn pick_file_dialog(
     let title: Vec<u16> = title_str.encode_utf16().collect();
     let init_dir_w: Option<Vec<u16>> =
         initial_dir.map(|p| p.to_string_lossy().encode_utf16().chain(Some(0)).collect());
-    let def_ext_w: Option<Vec<u16>> =
-        def_ext.map(|e| e.encode_utf16().chain(Some(0)).collect());
+    let def_ext_w: Option<Vec<u16>> = def_ext.map(|e| e.encode_utf16().chain(Some(0)).collect());
 
     unsafe {
         let dll_w: Vec<u16> = "comdlg32.dll\0".encode_utf16().collect();
@@ -724,9 +882,7 @@ fn pick_file_dialog(
         } else {
             c"GetOpenFileNameW"
         };
-        let Some(proc) = GetProcAddress(hmod, sym.as_ptr() as *const u8) else {
-            return None;
-        };
+        let proc = GetProcAddress(hmod, sym.as_ptr() as *const u8)?;
         let dlg_fn: FnFileDialogW = std::mem::transmute_copy(&proc);
 
         let mut file_buf = vec![0u16; 1024];
@@ -747,15 +903,9 @@ fn pick_file_dialog(
         ofn.n_filter_index = 1;
         ofn.lpstr_file = file_buf.as_mut_ptr();
         ofn.n_max_file = file_buf.len() as u32;
-        ofn.lpstr_initial_dir = init_dir_w
-            .as_ref()
-            .map(|v| v.as_ptr())
-            .unwrap_or(null());
+        ofn.lpstr_initial_dir = init_dir_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null());
         ofn.lpstr_title = title.as_ptr();
-        ofn.lpstr_def_ext = def_ext_w
-            .as_ref()
-            .map(|v| v.as_ptr())
-            .unwrap_or(null());
+        ofn.lpstr_def_ext = def_ext_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null());
         ofn.flags = if save_mode {
             OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER
         } else {
@@ -779,4 +929,241 @@ pub fn init_platform_summary() -> String {
         env!("CARGO_PKG_VERSION"),
         is_autostart_enabled()
     )
+}
+
+pub fn notify_update(message: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{NIF_INFO, NIIF_INFO};
+    let hwnd = TRAY_HWND.load(Ordering::Acquire) as HWND;
+    if hwnd.is_null() || session_locked() || system_suspended() || is_main_window_visible() {
+        return false;
+    }
+    // Same HWND and icon ID registered by PlatformSessionHost. Bounded UTF-16 buffers.
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO;
+        for (dst, v) in nid.szInfoTitle.iter_mut().zip("AIGO-RS".encode_utf16()) {
+            *dst = v;
+        }
+        for (dst, v) in nid.szInfo.iter_mut().take(255).zip(message.encode_utf16()) {
+            *dst = v;
+        }
+        Shell_NotifyIconW(NIM_MODIFY, &nid) != 0
+    }
+}
+
+pub fn set_title(title: &str) {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire) as HWND;
+    if !hwnd.is_null() {
+        let wide: Vec<_> = title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(hwnd, wide.as_ptr());
+        }
+    }
+}
+
+/// Called only from a short-lived dialog thread after explicit user action.
+pub fn confirm(question: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    };
+    let msg: Vec<_> = question.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        MessageBoxW(
+            MAIN_HWND.load(Ordering::Acquire) as HWND,
+            msg.as_ptr(),
+            windows_sys::core::w!("AIGO-RS"),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+        ) == IDYES
+    }
+}
+
+pub fn foreground_name() -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    // The OS handle is query-only, and the full path never leaves this function.
+    unsafe {
+        let mut pid = 0;
+        if GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) == 0 {
+            return None;
+        }
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
+        }
+        let mut buffer = [0u16; 1024];
+        let mut len = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, buffer.as_mut_ptr(), &mut len);
+        CloseHandle(proc);
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16(buffer.get(..len as usize)?).ok()?;
+        Some(
+            std::path::Path::new(&path)
+                .file_name()?
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+}
+
+// TaskbarCreated can arrive more than once. An existing icon rejects ADD
+// but can still be updated using the same window and ID.
+fn ensure_icon(mut notify: impl FnMut(u32) -> bool) -> bool {
+    notify(NIM_ADD) || notify(NIM_MODIFY)
+}
+fn recover_window(icon_ready: bool, session: Option<usize>, visible: bool) -> bool {
+    !icon_ready && session.is_some() && !visible
+}
+
+#[test]
+fn tray_restart_duplicate_broadcast_and_locked_failure() {
+    let mut operations = Vec::new();
+    for success in [Some(NIM_ADD), Some(NIM_MODIFY), None] {
+        operations.clear();
+        let ready = ensure_icon(|op| {
+            operations.push(op);
+            Some(op) == success
+        });
+        assert_eq!(ready, success.is_some());
+        assert_eq!(
+            operations,
+            if success == Some(NIM_ADD) {
+                vec![NIM_ADD]
+            } else {
+                vec![NIM_ADD, NIM_MODIFY]
+            }
+        );
+        assert!(!recover_window(ready, None, false));
+        assert!(!recover_window(ready, Some(4), true));
+        assert_eq!(recover_window(ready, Some(4), false), !ready);
+    }
+}
+
+fn tray_available() -> bool {
+    TRAY_HWND.load(Ordering::Acquire) != 0
+}
+
+pub fn interactive_epoch() -> Option<usize> {
+    let epoch = SESSION_EPOCH.load(Ordering::Acquire);
+    (!session_locked() && !system_suspended()).then_some(epoch)
+}
+
+pub(super) fn menu_command(
+    current: Option<usize>,
+    epoch: usize,
+    menu_id: usize,
+) -> Option<UiCommand> {
+    if current != Some(epoch) {
+        return None;
+    }
+    Some(match menu_id {
+        MENU_WAKE => UiCommand::SetPower(true),
+        MENU_SLEEP => UiCommand::SetPower(false),
+        1010..=1012 => UiCommand::ApplyPreset(["cyber", "minimal", "clock"][menu_id - 1010].into()),
+        1020..=1022 => UiCommand::SetBrightness([25, 50, 100][menu_id - 1020]),
+        _ => return None,
+    })
+}
+fn queue_shortcut(epoch: usize, menu_id: usize) {
+    if menu_command(interactive_epoch(), epoch, menu_id).is_some() {
+        if let Ok(tx) = SESSION_CMD_TX.lock() {
+            if let Some(tx) = tx.as_ref() {
+                let _ = tx.send(UiCommand::SessionShortcut { epoch, menu_id });
+            }
+        }
+    }
+}
+
+#[derive(Default, Copy, Clone)]
+struct Hotkeys([Option<char>; 3]);
+thread_local! {
+    static ACTIVE_HOTKEYS:std::cell::Cell<Hotkeys>=const{std::cell::Cell::new(Hotkeys([None;3]))};
+}
+impl Hotkeys {
+    fn register(keys: Option<[char; 3]>, mut register: impl FnMut(i32, char) -> bool) -> Self {
+        let mut active = Self::default();
+        if let Some(keys) = keys {
+            for (i, key) in keys.into_iter().enumerate() {
+                if register(i as i32 + 1, key) {
+                    active.0[i] = Some(key);
+                }
+            }
+        }
+        active
+    }
+    fn menu_id(self, id: usize, packed: LPARAM) -> Option<usize> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
+        let i = id.checked_sub(1)?;
+        let key = self.0.get(i).copied().flatten()?;
+        let data = packed as u32;
+        ((data & 0xffff & !MOD_NOREPEAT) == (MOD_CONTROL | MOD_ALT) && data >> 16 == key as u32)
+            .then_some(1010 + i)
+    }
+    fn clear(&mut self, mut remove: impl FnMut(i32)) {
+        for (i, key) in self.0.iter_mut().enumerate() {
+            if key.take().is_some() {
+                remove(i as i32 + 1);
+            }
+        }
+    }
+}
+fn unregister_hotkeys(hwnd: HWND) {
+    let mut active = ACTIVE_HOTKEYS.take();
+    active.clear(|id| {
+        // Called on the registering window thread, once for each owned registration.
+        unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(hwnd, id);
+        }
+    });
+}
+
+#[test]
+fn hotkeys_never_run_in_locked_session() {
+    for id in [MENU_WAKE, MENU_SLEEP, 1010, 1011, 1012, 1020, 1021, 1022] {
+        assert!(menu_command(None, 1, id).is_none());
+        assert!(menu_command(Some(2), 1, id).is_none());
+        assert!(menu_command(Some(1), 1, id).is_some());
+    }
+    for id in [0, 1000, MENU_SHOW, MENU_EXIT, 1013, usize::MAX] {
+        assert!(menu_command(Some(1), 1, id).is_none());
+    }
+    for i in 0..3 {
+        let Some(UiCommand::ApplyPreset(preset)) = menu_command(Some(1), 1, i + 1010) else {
+            panic!()
+        };
+        assert!(aigo_render::find_preset(&preset).is_some());
+        assert!(
+            matches!(menu_command(Some(1),1,i+1020),Some(UiCommand::SetBrightness(v)) if v==[25,50,100][i])
+        );
+    }
+}
+#[test]
+fn hotkey_conflict_disable_and_duplicate_shutdown_are_isolated() {
+    let packed = |key: char| ((key as isize) << 16) | 3;
+    let disabled = Hotkeys::register(None, |_, _| panic!());
+    assert_eq!(disabled.menu_id(1, packed('A')), None);
+    let mut active = Hotkeys::register(Some(['A', 'B', '3']), |id, _| id != 2);
+    assert_eq!(active.menu_id(1, packed('A')), Some(1010));
+    assert_eq!(active.menu_id(3, packed('3')), Some(1012));
+    assert_eq!(active.menu_id(2, packed('B')), None);
+    assert_eq!(active.menu_id(1, packed('A') ^ 1), None);
+    for id in [0, 1, 4, usize::MAX] {
+        assert_eq!(active.menu_id(id, packed('B')), None);
+    }
+    let mut removed = vec![];
+    for _ in 0..2 {
+        active.clear(|id| removed.push(id));
+    }
+    assert_eq!(removed, [1, 3]);
+    assert_eq!(active.menu_id(1, packed('A')), None);
 }

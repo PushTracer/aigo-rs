@@ -77,7 +77,10 @@ impl fmt::Display for ProtoError {
             Self::EmptyImage => write!(f, "image buffer is empty"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Self::ForbiddenBootloaderDevice => {
-                write!(f, "refusing to access bootloader device VID 0x33C3 / PID 0x6677")
+                write!(
+                    f,
+                    "refusing to access bootloader device VID 0x33C3 / PID 0x6677"
+                )
             }
         }
     }

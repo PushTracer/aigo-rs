@@ -58,6 +58,10 @@ pub enum WidgetKind {
         fill_alpha: u8,
     },
     Rect {
+        /// A restricted inline SVG polyline in a 24x24 viewBox. No XML parser,
+        /// files, URLs, style, scripts or nested elements are accepted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        svg: Option<String>,
         color: [u8; 3],
         alpha: u8,
         border_color: Option<[u8; 3]>,
@@ -69,9 +73,93 @@ fn default_true() -> bool {
     true
 }
 
+/// Additional per-widget presentation options. Old themes use their original appearance.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WidgetOptions {
+    pub group: Option<u32>,
+    pub locked: bool,
+    pub variant: u8,
+    pub range: Option<[f32; 2]>,
+    pub warn_at: Option<f32>,
+    pub smooth: bool,
+}
+
+impl WidgetOptions {
+    fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn ratio(&self, snapshot: &aigo_telemetry::TelemetrySnapshot, key: &str) -> Option<f32> {
+        let Some([min, max]) = self.range else {
+            return snapshot.metric_ratio(key);
+        };
+        let value = match key {
+            "ssd_temp" => snapshot.ssd_temp_c?,
+            "fps" => snapshot.fps? as f32,
+            "cpu_temp" => snapshot.cpu_temp_c?,
+            "gpu_temp" => snapshot.gpu_temp_c?,
+            "gpu_hotspot" => snapshot.gpu_hotspot_c?,
+            "cpu_power" => snapshot.cpu_power_w?,
+            "gpu_power" => snapshot.gpu_power_w?,
+            "cpu_fan" => snapshot.cpu_fan_rpm? as f32,
+            "pump_rpm" => snapshot.pump_rpm? as f32,
+            "cpu_freq" => snapshot.cpu_freq_mhz? as f32,
+            "gpu_freq" => snapshot.gpu_freq_mhz? as f32,
+            "mem_used" => snapshot.mem_used_mb as f32 / 1024.,
+            "mem_free" => snapshot.mem_free_mb as f32 / 1024.,
+            "net_rx" => snapshot.net_rx_kbps,
+            "net_tx" => snapshot.net_tx_kbps,
+            _ => snapshot.metric_ratio(key)? * 100.,
+        };
+        (value.is_finite() && max > min).then(|| ((value - min) / (max - min)).clamp(0., 1.))
+    }
+    /// Short trailing mean for graph geometry only. Do not bridge a missing
+    /// sample, a clock reset or a suspend gap. Alarms still use current values.
+    pub fn plot_ratio(
+        &self,
+        current: &aigo_telemetry::TelemetrySnapshot,
+        key: &str,
+        prior: &[aigo_telemetry::TelemetrySnapshot],
+    ) -> Option<f32> {
+        let mut value = self.ratio(current, key)?;
+        if !self.smooth {
+            return Some(value);
+        }
+        let mut n = 1;
+        let mut ts = current.timestamp_ms;
+        for sample in prior.iter().rev().take(3) {
+            if ts == sample.timestamp_ms {
+                continue;
+            }
+            if sample.timestamp_ms > ts || ts - sample.timestamp_ms > 10000 {
+                break;
+            }
+            let Some(v) = self.ratio(sample, key) else {
+                break;
+            };
+            value += v;
+            ts = sample.timestamp_ms;
+            n += 1;
+            if n == 3 {
+                break;
+            }
+        }
+        Some(value / n as f32)
+    }
+
+    pub fn tint(&self, ratio: Option<f32>, normal: [u8; 3]) -> [u8; 3] {
+        match (ratio, self.warn_at) {
+            (Some(r), Some(t)) if r >= t => [255, 91, 104],
+            _ => normal,
+        }
+    }
+}
+
 /// Single positioned widget in a [`ThemeManifest`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OsdWidget {
+    #[serde(default, skip_serializing_if = "WidgetOptions::empty")]
+    pub options: WidgetOptions,
     pub id: String,
     pub x: i32,
     pub y: i32,
@@ -103,17 +191,17 @@ pub struct ThemeManifest {
 
 impl ThemeManifest {
     pub fn save_to_json_file(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create theme dir {}: {e}", parent.display()))?;
-            }
-        }
+        self.validate()?;
         let json = self.export_bundle_json()?;
-        fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+        aigo_media::storage::save_json(path, &json, |text| {
+            Self::import_bundle_json(text).map(|_| ())
+        })
     }
 
     pub fn load_from_json_file(path: &Path) -> Result<Self, String> {
+        if fs::metadata(path).map_err(|e| e.to_string())?.len() > 2_097_152 {
+            return Err("theme exceeds 2 MiB".into());
+        }
         let text = fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         Self::import_bundle_json(&text)
@@ -124,18 +212,131 @@ impl ThemeManifest {
     }
 
     pub fn import_bundle_json(json: &str) -> Result<Self, String> {
+        if json.len() > 2_097_152 {
+            return Err("theme exceeds 2 MiB".into());
+        }
         let manifest: Self =
             serde_json::from_str(json).map_err(|e| format!("theme deserialize failed: {e}"))?;
-        if manifest.width == 0 || manifest.height == 0 {
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema_version != 1
+            || !matches!(self.rotation, 0 | 90 | 180 | 270)
+            || !(1..=30).contains(&self.target_fps)
+        {
+            return Err("unsupported theme version, rotation or frame rate".into());
+        }
+        if self.width > 4096
+            || self.height > 4096
+            || u32::from(self.width) * u32::from(self.height) > 2_097_152
+            || self.widgets.len() > 256
+            || self.id.len() > 128
+            || self.name.len() > 512
+        {
+            return Err("theme budget exceeded".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut icon_points = 0;
+        let mut masks = 0;
+        for w in &self.widgets {
+            if w.id.trim().is_empty()
+                || !ids.insert(&w.id)
+                || w.id.len() > 128
+                || w.x.unsigned_abs() > 4096
+                || w.y.unsigned_abs() > 4096
+                || !(1..=4096).contains(&w.w)
+                || !(1..=4096).contains(&w.h)
+                || w.font_family.len() > 64
+                || w.z_index.unsigned_abs() > 1_000_000
+            {
+                return Err("invalid or duplicate widget".into());
+            }
+            if w.options.variant > 2
+                || w.options
+                    .range
+                    .is_some_and(|[a, b]| !a.is_finite() || !b.is_finite() || a >= b)
+                || w.options.warn_at.is_some_and(|r| !(0.0..=1.).contains(&r))
+            {
+                return Err("invalid chart range or threshold".into());
+            }
+            match &w.kind {
+                WidgetKind::Rect { svg: Some(svg), .. } => {
+                    icon_points += parse_icon(svg)?.len();
+                    if icon_points > 1024 {
+                        return Err("theme exceeds icon budget".into());
+                    }
+                }
+                WidgetKind::Rect { svg: None, .. } if w.options.variant == 1 => {
+                    masks += 1;
+                    if masks > 1 {
+                        return Err("only one circular background mask is supported".into());
+                    }
+                }
+                WidgetKind::Label { font_size, .. }
+                | WidgetKind::Metric { font_size, .. }
+                | WidgetKind::Clock { font_size, .. }
+                    if !(1..=256).contains(font_size) =>
+                {
+                    return Err("invalid font size".into())
+                }
+                WidgetKind::ArcGauge { thickness, .. } if !(1..=256).contains(thickness) => {
+                    return Err("invalid gauge width".into())
+                }
+                WidgetKind::Label { text, .. } if text.len() > 4096 => {
+                    return Err("label exceeds budget".into())
+                }
+                WidgetKind::Metric { prefix, suffix, .. } if prefix.len() + suffix.len() > 4096 => {
+                    return Err("metric exceeds budget".into())
+                }
+                _ => (),
+            }
+        }
+        match &self.background {
+            BackgroundSpec::Image { path, crop }
+            | BackgroundSpec::Video { path, crop }
+            | BackgroundSpec::Gif { path, crop } => {
+                if path.is_empty()
+                    || path.starts_with(['/', '\\'])
+                    || path.split(['/', '\\']).any(|p| p == "..")
+                    || path.contains("://")
+                    || !matches!(crop.rotation, 0 | 90 | 180 | 270)
+                    || !(0.01..=16.).contains(&crop.zoom)
+                    || !crop.offset_x.is_finite()
+                    || !crop.offset_y.is_finite()
+                {
+                    return Err("invalid background reference or crop".into());
+                }
+            }
+            BackgroundSpec::ScreenCapture { region }
+                if region.width == 0
+                    || region.height == 0
+                    || u64::from(region.width) * u64::from(region.height) > 33_177_600 =>
+            {
+                return Err("capture exceeds budget".into())
+            }
+            _ => (),
+        }
+        if self.width < 24 || self.height < 16 {
             return Err("theme width/height must be positive".to_string());
         }
         // EditorSave uses this ID as a Windows filename under the theme directory.
         // Reject path components, drive prefixes, ADS and DOS device aliases.
-        let id = &manifest.id;
-        let stem = id.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
-                .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n));
+        let id = &self.id;
+        let stem = id
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n));
         if id.trim().is_empty()
             || id.ends_with(['.', ' '])
             || id.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
@@ -144,7 +345,7 @@ impl ThemeManifest {
         {
             return Err("theme id must be a safe filename without a path".into());
         }
-        Ok(manifest)
+        Ok(())
     }
 
     /// Returns all visible widgets sorted by `z_index` ascending.
@@ -164,11 +365,25 @@ impl ThemeManifest {
         for w in self.widgets.iter().filter(|w| w.visible) {
             mask |= match &w.kind {
                 WidgetKind::Clock { .. } => TelemetryMask::CLOCK,
-                WidgetKind::Metric { key, .. }
-                | WidgetKind::ProgressBar { key, .. }
-                | WidgetKind::ArcGauge { key, .. } => TelemetryMask::for_metric_key(key),
+                WidgetKind::Metric { key, .. } => TelemetryMask::for_metric_key(key),
+                WidgetKind::ProgressBar { key, .. } | WidgetKind::ArcGauge { key, .. } => {
+                    let mut mask = TelemetryMask::for_metric_key(key);
+                    if w.options.smooth {
+                        mask |= TelemetryMask::HISTORY;
+                    }
+                    mask
+                }
                 WidgetKind::Sparkline { key, .. } => {
-                    TelemetryMask::for_metric_key(key) | TelemetryMask::HISTORY
+                    let extra = if w.options.variant == 2 {
+                        TelemetryMask::for_metric_key(if key == "cpu_usage" {
+                            "gpu_usage"
+                        } else {
+                            "cpu_usage"
+                        })
+                    } else {
+                        TelemetryMask::NONE
+                    };
+                    TelemetryMask::for_metric_key(key) | TelemetryMask::HISTORY | extra
                 }
                 WidgetKind::Label { .. } | WidgetKind::Rect { .. } => TelemetryMask::NONE,
             };
@@ -205,6 +420,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
         widgets: vec![
             // Outer accent frame
             OsdWidget {
+                options: Default::default(),
                 id: "bg_frame".to_string(),
                 x: 8,
                 y: 8,
@@ -215,6 +431,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 font_family: String::new(),
                 bold: true,
                 kind: WidgetKind::Rect {
+                    svg: None,
                     color: [12, 22, 36],
                     alpha: 180,
                     border_color: Some([0, 200, 255]),
@@ -223,6 +440,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
             },
             // Header brand + time
             OsdWidget {
+                options: Default::default(),
                 id: "brand_label".to_string(),
                 x: 24,
                 y: 20,
@@ -239,6 +457,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "top_clock".to_string(),
                 x: 188,
                 y: 20,
@@ -256,6 +475,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
             },
             // Left Arc Gauge: CPU Usage
             OsdWidget {
+                options: Default::default(),
                 id: "cpu_arc".to_string(),
                 x: 20,
                 y: 52,
@@ -275,6 +495,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
             },
             // Right Arc Gauge: GPU Temp (NVML live!)
             OsdWidget {
+                options: Default::default(),
                 id: "gpu_arc".to_string(),
                 x: 168,
                 y: 52,
@@ -294,6 +515,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
             },
             // GPU load & power row
             OsdWidget {
+                options: Default::default(),
                 id: "gpu_load_text".to_string(),
                 x: 24,
                 y: 192,
@@ -312,6 +534,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "gpu_pwr_text".to_string(),
                 x: 170,
                 y: 192,
@@ -331,6 +554,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
             },
             // Memory label + bar
             OsdWidget {
+                options: Default::default(),
                 id: "mem_text".to_string(),
                 x: 24,
                 y: 220,
@@ -349,6 +573,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "mem_bar".to_string(),
                 x: 24,
                 y: 244,
@@ -367,6 +592,7 @@ pub fn preset_cyber_telemetry() -> ThemeManifest {
             },
             // Bottom CPU Sparkline
             OsdWidget {
+                options: Default::default(),
                 id: "cpu_spark".to_string(),
                 x: 24,
                 y: 266,
@@ -400,6 +626,7 @@ pub fn preset_minimal_ring() -> ThemeManifest {
         osd_enabled: true,
         widgets: vec![
             OsdWidget {
+                options: Default::default(),
                 id: "main_ring".to_string(),
                 x: 20,
                 y: 20,
@@ -418,6 +645,7 @@ pub fn preset_minimal_ring() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "ring_cpu".to_string(),
                 x: 80,
                 y: 224,
@@ -436,6 +664,7 @@ pub fn preset_minimal_ring() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "ring_clock".to_string(),
                 x: 100,
                 y: 74,
@@ -472,6 +701,7 @@ pub fn preset_clean_clock() -> ThemeManifest {
         osd_enabled: true,
         widgets: vec![
             OsdWidget {
+                options: Default::default(),
                 id: "big_clock".to_string(),
                 x: 20,
                 y: 92,
@@ -488,6 +718,7 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "date_label".to_string(),
                 x: 64,
                 y: 168,
@@ -506,6 +737,7 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "footer_card".to_string(),
                 x: 24,
                 y: 232,
@@ -516,6 +748,7 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 font_family: String::new(),
                 bold: true,
                 kind: WidgetKind::Rect {
+                    svg: None,
                     color: [20, 28, 44],
                     alpha: 200,
                     border_color: Some([60, 90, 140]),
@@ -523,6 +756,7 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "footer_cpu".to_string(),
                 x: 40,
                 y: 248,
@@ -541,6 +775,7 @@ pub fn preset_clean_clock() -> ThemeManifest {
                 },
             },
             OsdWidget {
+                options: Default::default(),
                 id: "footer_gpu".to_string(),
                 x: 170,
                 y: 248,
@@ -560,4 +795,82 @@ pub fn preset_clean_clock() -> ThemeManifest {
             },
         ],
     }
+}
+
+pub(crate) fn parse_icon(svg: &str) -> Result<Vec<(u8, u8)>, String> {
+    if svg.len() > 1024 {
+        return Err("SVG exceeds 1 KiB".into());
+    }
+    let data = svg
+        .strip_prefix(r#"<svg viewBox="0 0 24 24"><polyline points=""#)
+        .and_then(|s| s.strip_suffix(r#""/></svg>"#))
+        .ok_or("unsupported SVG subset")?;
+    let mut points = Vec::new();
+    for pair in data.split_ascii_whitespace() {
+        let (x, y) = pair.split_once(',').ok_or("invalid point")?;
+        let coordinate = |v: &str| {
+            v.parse::<u8>()
+                .ok()
+                .filter(|&n| n <= 24)
+                .ok_or("invalid coordinate")
+        };
+        points.push((coordinate(x)?, coordinate(y)?));
+    }
+    if !(2..=64).contains(&points.len()) {
+        return Err("invalid SVG complexity".into());
+    }
+    Ok(points)
+}
+
+#[test]
+fn icons_only_accept_bounded_inline_polylines() {
+    let svg = r#"<svg viewBox="0 0 24 24"><polyline points="0,0 12,24 24,0"/></svg>"#;
+    assert_eq!(parse_icon(svg).unwrap().len(), 3);
+    for invalid in [
+        svg.replace("12,24", "25,24"),
+        svg.replace("0,0", &"0,0 ".repeat(65)),
+        svg.replace("<polyline", "<script/><polyline"),
+        svg.replace("points=", "href='file:x' points="),
+    ] {
+        assert!(parse_icon(&invalid).is_err());
+    }
+}
+
+#[test]
+fn smooth_graphs_skip_gaps_duplicates_and_missing_values() {
+    let options = WidgetOptions {
+        smooth: true,
+        ..Default::default()
+    };
+    let sample = |timestamp_ms, gpu_usage_pct| aigo_telemetry::TelemetrySnapshot {
+        timestamp_ms,
+        gpu_usage_pct,
+        ..Default::default()
+    };
+    let mut h = [
+        sample(100, Some(0.)),
+        sample(400, Some(50.)),
+        sample(600, Some(100.)),
+    ];
+    assert_eq!(options.plot_ratio(&h[2], "gpu_usage", &h), Some(0.5));
+    assert_eq!(
+        WidgetOptions::default().plot_ratio(&h[2], "gpu_usage", &h),
+        Some(1.)
+    );
+    h[1].gpu_usage_pct = None;
+    assert_eq!(options.plot_ratio(&h[2], "gpu_usage", &h), Some(1.));
+    assert_eq!(options.plot_ratio(&h[1], "gpu_usage", &h[..1]), None);
+    assert_eq!(
+        options.plot_ratio(&sample(30000, Some(0.)), "gpu_usage", &h),
+        Some(0.)
+    );
+    let mut theme = preset_minimal_ring();
+    theme
+        .widgets
+        .retain(|w| matches!(w.kind, WidgetKind::ArcGauge { .. }));
+    assert!(!theme.widgets.is_empty());
+    theme.widgets[0].options.smooth = true;
+    assert!(theme
+        .required_telemetry_mask()
+        .contains(aigo_telemetry::TelemetryMask::HISTORY));
 }

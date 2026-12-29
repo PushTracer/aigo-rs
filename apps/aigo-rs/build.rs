@@ -5,6 +5,7 @@
 //! - `RT_ICON` (type 3), IDs `1..=N` (raw ICO frame payloads, when `assets/icon.ico` exists)
 //! - `RT_GROUP_ICON` (type 14), ID `1` (`GRPICONDIR` + `GRPICONDIRENTRY[]`)
 //! - `RT_MANIFEST` (type 24), ID `1` (Windows `PerMonitorV2` DPI-awareness XML manifest)
+//!
 //! with `IMAGE_REL_AMD64_ADDR32NB` (RVA) relocations on every `IMAGE_RESOURCE_DATA_ENTRY`.
 
 use std::env;
@@ -18,7 +19,7 @@ const LANG_NEUTRAL: u32 = 0x0409; // en-US standard default
 
 const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.1.1.0" processorArchitecture="amd64" name="PushTracer.AigoRs" type="win32"/>
+  <assemblyIdentity version="@VERSION@.0" processorArchitecture="amd64" name="PushTracer.AigoRs" type="win32"/>
   <description>AIGO-RS Native Cooler LCD Control Center</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -74,7 +75,11 @@ fn main() {
         Vec::new()
     };
 
-    let coff = build_rsrc_coff(&frames, MANIFEST_XML.as_bytes());
+    let manifest = MANIFEST_XML.replace(
+        "@VERSION@",
+        env!("CARGO_PKG_VERSION").split(['-', '+']).next().unwrap(),
+    );
+    let coff = build_rsrc_coff(&frames, manifest.as_bytes());
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let obj_path = out_dir.join("aigo_rsrc.o");
     fs::write(&obj_path, coff).expect("write aigo_rsrc.o");
@@ -222,7 +227,13 @@ fn build_rsrc_coff(frames: &[IcoFrame], manifest: &[u8]) -> Vec<u8> {
                 (i + 1) as u32,
                 0x8000_0000 | lang_off as u32,
             );
-            append_leaf(&mut rsrc, lang_off, data_ent_off, &f.bytes, &mut reloc_offsets);
+            append_leaf(
+                &mut rsrc,
+                lang_off,
+                data_ent_off,
+                &f.bytes,
+                &mut reloc_offsets,
+            );
             leaf_idx += 1;
         }
 

@@ -1,4 +1,4 @@
-//! Native `mirui 0.64` desktop UI, i18n, config persistence, and shared view state.
+//! Native `mirui 0.65` desktop UI, i18n, config persistence, and shared view state.
 
 pub mod app;
 pub mod config;
@@ -34,14 +34,18 @@ mod tests {
         let path = std::env::temp_dir().join("aigo_ui_cfg_test.json");
         let _ = std::fs::remove_file(&path);
 
-        let mut cfg = AppConfig::default();
-        cfg.brightness = 77;
-        cfg.temp_unit = TempUnit::Fahrenheit;
-        cfg.language = Language::EnUs;
+        let cfg = AppConfig {
+            brightness: 77,
+            temp_unit: TempUnit::Fahrenheit,
+            language: Language::EnUs,
+            auto_check_updates: false,
+            ..Default::default()
+        };
         cfg.save(&path).expect("save config");
 
         let loaded = AppConfig::load_or_default(&path);
         assert_eq!(loaded.brightness, 77);
+        assert!(!loaded.auto_check_updates);
         assert_eq!(loaded.temp_unit, TempUnit::Fahrenheit);
         assert_eq!(loaded.language, Language::EnUs);
         let _ = std::fs::remove_file(&path);

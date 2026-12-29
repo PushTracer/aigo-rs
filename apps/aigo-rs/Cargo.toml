@@ -11,6 +11,8 @@ categories.workspace = true
 description = "AIGO-RS native desktop client (4-thread architecture: mirui UI, telemetry, render + mirvm, HID transport)."
 
 [dependencies]
+semver = "1"
+serde = { workspace = true, features = ["std"] }
 aigo-proto = { workspace = true }
 aigo-transport = { workspace = true }
 aigo-telemetry = { workspace = true }
@@ -21,4 +23,11 @@ clap = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Security_Cryptography"] }
+
+[features]
+online-test = []
+
+[dev-dependencies]
+gif = { workspace = true }
+image = { workspace = true }

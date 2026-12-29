@@ -97,11 +97,19 @@ pub struct TelemetrySnapshot {
     pub net_rx_kbps: f32,
     pub net_tx_kbps: f32,
     pub disk_usage_pct: f32,
+    #[serde(default)]
+    pub ssd_temp_c: Option<f32>,
     pub fps: Option<u32>,
     #[serde(default)]
     pub uptime_secs: u64,
     #[serde(default)]
     pub sensor_source: Option<String>,
+    #[serde(default)]
+    pub sensor_sources: Vec<(String, String)>,
+    #[serde(skip)]
+    pub sensor_choices: std::sync::Arc<[(String, String)]>,
+    #[serde(skip)]
+    pub stale_sources: Vec<&'static str>,
     pub process_rss_mb: f32,
     #[serde(default)]
     pub process_private_mb: f32,
@@ -148,7 +156,8 @@ impl TelemetryMask {
         match key {
             "cpu_usage" => Self::CPU_USAGE,
             "cpu_freq" => Self::CPU_FREQ,
-            "cpu_temp" | "cpu_power" | "cpu_fan" | "gpu_hotspot" | "pump_rpm" => Self::EXT_SENSORS,
+            "cpu_temp" | "cpu_power" | "cpu_fan" | "gpu_hotspot" | "pump_rpm" | "fps"
+            | "ssd_temp" => Self::EXT_SENSORS,
             "gpu_usage" | "gpu_temp" | "gpu_power" | "gpu_freq" | "gpu_mem_freq"
             | "gpu_mem_util" | "gpu_mem" | "gpu_mem_pct" | "gpu_fan" | "gpu_pstate" => {
                 Self::GPU_NVML
@@ -262,6 +271,8 @@ pub const METRIC_CATALOG: &[(&str, &str, &str)] = &[
     ("net_rx", "网络下行", "DL "),
     ("net_tx", "网络上行", "UL "),
     ("pump_rpm", "水泵转速", "PUMP "),
+    ("fps", "游戏帧率", "GAME "),
+    ("ssd_temp", "固态硬盘温度", "SSD "),
     ("clock_hm", "时间 HH:MM", ""),
     ("clock_hms", "时间 HH:MM:SS", ""),
     ("date", "日期", ""),
@@ -335,7 +346,9 @@ impl TelemetrySnapshot {
                 .map(|p| format!("{p}%"))
                 .unwrap_or_else(|| "--".to_string()),
             "gpu_mem" => match (self.gpu_mem_used_mb, self.gpu_mem_total_mb) {
-                (Some(u), Some(t)) if t > 0 => format!("{:.1}/{:.0}G", u as f32 / 1024.0, t as f32 / 1024.0),
+                (Some(u), Some(t)) if t > 0 => {
+                    format!("{:.1}/{:.0}G", u as f32 / 1024.0, t as f32 / 1024.0)
+                }
                 _ => "--".to_string(),
             },
             "gpu_mem_pct" => match (self.gpu_mem_used_mb, self.gpu_mem_total_mb) {
@@ -346,6 +359,10 @@ impl TelemetrySnapshot {
             "mem_used" => format!("{:.1}G", self.mem_used_mb as f32 / 1024.0),
             "mem_free" => format!("{:.1}G", self.mem_free_mb as f32 / 1024.0),
             "mem_total" => format!("{:.0}G", self.mem_total_mb as f32 / 1024.0),
+            "ssd_temp" => self
+                .ssd_temp_c
+                .map(|v| format!("{:.0}{}", unit.convert_from_c(v), unit.suffix()))
+                .unwrap_or_else(|| "--".into()),
             "pump_rpm" => self
                 .pump_rpm
                 .map(|r| format!("{r} RPM"))
@@ -372,31 +389,45 @@ impl TelemetrySnapshot {
 
     /// Returns a normalized `0.0..=1.0` ratio for gauges, bars, and sparklines.
     pub fn metric_ratio_by_key(&self, key: &str) -> f32 {
+        self.metric_ratio(key).unwrap_or_default()
+    }
+
+    /// None means a missing sample, not an idle fan.
+    pub fn metric_ratio(&self, key: &str) -> Option<f32> {
         let raw = match key {
+            "cpu_fan" => self.cpu_fan_rpm? as f32 / 3000.,
+            "pump_rpm" => self.pump_rpm? as f32 / 3500.,
+            "mem_used" if self.mem_total_mb > 0 => {
+                self.mem_used_mb as f32 / self.mem_total_mb as f32
+            }
+            "mem_free" if self.mem_total_mb > 0 => {
+                self.mem_free_mb as f32 / self.mem_total_mb as f32
+            }
             "cpu_usage" => self.cpu_usage_pct / 100.0,
-            "cpu_temp" => self.cpu_temp_c.unwrap_or(0.0) / 100.0,
-            "cpu_power" => self.cpu_power_w.unwrap_or(0.0) / 200.0,
-            "gpu_usage" => self.gpu_usage_pct.unwrap_or(0.0) / 100.0,
-            "gpu_temp" => self.gpu_temp_c.unwrap_or(0.0) / 100.0,
-            "gpu_hotspot" => self.gpu_hotspot_c.unwrap_or(0.0) / 110.0,
-            "gpu_power" => self.gpu_power_w.unwrap_or(0.0) / 350.0,
-            "gpu_fan" => self.gpu_fan_pct.unwrap_or(0) as f32 / 100.0,
-            "gpu_mem_util" => self.gpu_mem_util_pct.unwrap_or(0.0) / 100.0,
+            "cpu_temp" => self.cpu_temp_c? / 100.0,
+            "cpu_power" => self.cpu_power_w? / 200.0,
+            "gpu_usage" => self.gpu_usage_pct? / 100.0,
+            "gpu_temp" => self.gpu_temp_c? / 100.0,
+            "gpu_hotspot" => self.gpu_hotspot_c? / 110.0,
+            "gpu_power" => self.gpu_power_w? / 350.0,
+            "gpu_fan" => self.gpu_fan_pct? as f32 / 100.0,
+            "gpu_mem_util" => self.gpu_mem_util_pct? / 100.0,
             "gpu_mem" | "gpu_mem_pct" => match (self.gpu_mem_used_mb, self.gpu_mem_total_mb) {
                 (Some(u), Some(t)) if t > 0 => u as f32 / t as f32,
-                _ => 0.0,
+                _ => return None,
             },
-            "cpu_freq" => self.cpu_freq_mhz.unwrap_or(0) as f32 / 6000.0,
-            "gpu_freq" => self.gpu_freq_mhz.unwrap_or(0) as f32 / 3200.0,
-            "gpu_mem_freq" => self.gpu_mem_freq_mhz.unwrap_or(0) as f32 / 16000.0,
+            "cpu_freq" => self.cpu_freq_mhz? as f32 / 6000.0,
+            "gpu_freq" => self.gpu_freq_mhz? as f32 / 3200.0,
+            "gpu_mem_freq" => self.gpu_mem_freq_mhz? as f32 / 16000.0,
             "mem_usage" => self.mem_usage_pct / 100.0,
             "disk_usage" => self.disk_usage_pct / 100.0,
             "net_rx" => (self.net_rx_kbps / 10_240.0).min(1.0),
             "net_tx" => (self.net_tx_kbps / 10_240.0).min(1.0),
-            "fps" => self.fps.unwrap_or(0) as f32 / 240.0,
-            _ => 0.0,
+            "ssd_temp" => self.ssd_temp_c? / 90.,
+            "fps" => self.fps? as f32 / 240.0,
+            _ => return None,
         };
-        raw.clamp(0.0, 1.0)
+        raw.is_finite().then(|| raw.clamp(0.0, 1.0))
     }
 
     /// Returns a compact short value (without trailing unit text) for big dial readouts.
@@ -446,4 +477,29 @@ pub struct SystemSpec {
     pub os_build: String,
     pub disks: Vec<String>,
     pub network_adapters: Vec<String>,
+}
+
+#[test]
+fn ratio_missing_zero_and_ranges() {
+    let mut s = TelemetrySnapshot::default();
+    assert_eq!(s.metric_ratio("pump_rpm"), None);
+    s.pump_rpm = Some(0);
+    assert_eq!(s.metric_ratio("pump_rpm"), Some(0.));
+    s.pump_rpm = Some(1750);
+    s.cpu_fan_rpm = Some(1500);
+    s.mem_total_mb = 1024;
+    s.mem_used_mb = 512;
+    s.mem_free_mb = 512;
+    for k in ["pump_rpm", "cpu_fan", "mem_used", "mem_free"] {
+        assert_eq!(s.metric_ratio(k), Some(0.5))
+    }
+    s.cpu_temp_c = Some(f32::NAN);
+    assert_eq!(s.metric_ratio("cpu_temp"), None);
+    for (key, _, _) in METRIC_CATALOG {
+        assert!(!TelemetryMask::for_metric_key(key).is_empty(), "{key}");
+        assert!(
+            !s.metric_by_key(key, TempUnit::Celsius).is_empty()
+                || matches!(*key, "clock_hm" | "clock_hms" | "date")
+        );
+    }
 }

@@ -29,27 +29,112 @@ pub struct ExternalSensorReadings {
     pub cpu_fan_rpm: Option<u32>,
     pub pump_rpm: Option<u32>,
     pub gpu_hotspot_c: Option<f32>,
+    pub ssd_temp_c: Option<f32>,
+    pub game_fps: Option<u32>,
+    pub gpu_temp_c: Option<f32>,
+    pub gpu_usage_pct: Option<f32>,
     pub source: Option<&'static str>,
+    pub stale: Vec<&'static str>,
+    pub choices: Vec<(&'static str, String)>,
+    pub selected: Vec<(&'static str, String)>,
+    pub sources: Vec<(&'static str, &'static str)>,
 }
 
 /// Attempts to read HWiNFO64, AIDA64, MSI Afterburner, or LibreHardwareMonitor in read-only mode.
+pub type SourcePreferences = std::collections::BTreeMap<String, String>;
+
 pub fn read_external_sensors() -> ExternalSensorReadings {
-    if let Some(r) = try_read_hwinfo() {
-        return r;
+    read_preferred(&SourcePreferences::default())
+}
+
+pub(crate) fn read_preferred(preferences: &SourcePreferences) -> ExternalSensorReadings {
+    let mut out = ExternalSensorReadings::default();
+    if let Some(hw) = try_read_hwinfo(preferences) {
+        out.merge(hw, preferences);
     }
-    if let Some(r) = try_read_aida64() {
-        return r;
+    for read in [
+        try_read_aida64,
+        try_read_afterburner,
+        try_read_lhm_json,
+        try_read_lhm_http_throttled,
+    ] {
+        if let Some(next) = read() {
+            out.merge(next, preferences);
+        }
+        if out.sources.len() == 9 && preferences.is_empty() {
+            break;
+        }
     }
-    if let Some(r) = try_read_afterburner() {
-        return r;
+    out
+}
+
+impl ExternalSensorReadings {
+    fn merge(&mut self, other: Self, preferences: &SourcePreferences) {
+        self.stale.extend(other.stale);
+        self.choices.extend(other.choices);
+        let Some(source) = other.source else { return };
+        macro_rules! fill {
+            ($($field:ident),*)=>{$({
+                let key=stringify!($field);
+                let binding=other.selected.iter().find(|(k,_)|*k==key);
+                let preferred=preferences.get(key).is_some_and(|value|value==source || binding.is_some_and(|(_,id)|id==value));
+                if other.$field.is_some() && (self.$field.is_none() || preferred && !self.sources.contains(&(key,source))){
+                    self.$field=other.$field;
+                    self.source.get_or_insert(source);
+                    self.sources.retain(|(name,_)|*name!=key);
+                    self.sources.push((key,source));
+                    self.selected.retain(|(name,_)|*name!=key);
+                    if let Some(id)=binding{self.selected.push(id.clone());}
+                }
+            })*}
+        }
+        fill!(
+            cpu_temp_c,
+            cpu_power_w,
+            cpu_fan_rpm,
+            pump_rpm,
+            gpu_hotspot_c,
+            ssd_temp_c,
+            game_fps,
+            gpu_temp_c,
+            gpu_usage_pct
+        );
     }
-    if let Some(r) = try_read_lhm_json() {
-        return r;
-    }
-    if let Some(r) = try_read_lhm_http_throttled() {
-        return r;
-    }
-    ExternalSensorReadings::default()
+}
+
+#[test]
+fn merge_sensors_by_field() {
+    let mut out = ExternalSensorReadings::default();
+    out.merge(
+        ExternalSensorReadings {
+            source: Some("HWiNFO"),
+            cpu_temp_c: Some(51.),
+            ..Default::default()
+        },
+        &Default::default(),
+    );
+    out.merge(
+        ExternalSensorReadings {
+            source: Some("AIDA64"),
+            cpu_temp_c: Some(99.),
+            pump_rpm: Some(1750),
+            ..Default::default()
+        },
+        &Default::default(),
+    );
+    out.merge(
+        ExternalSensorReadings {
+            source: Some("MSI"),
+            gpu_hotspot_c: Some(72.),
+            ..Default::default()
+        },
+        &Default::default(),
+    );
+    assert_eq!(
+        (out.cpu_temp_c, out.pump_rpm, out.gpu_hotspot_c),
+        (Some(51.), Some(1750), Some(72.))
+    );
+    assert_eq!(out.sources.len(), 3);
 }
 
 fn open_readonly_mapping(names: &[&str]) -> Option<windows_sys::Win32::Foundation::HANDLE> {
@@ -94,7 +179,9 @@ struct ReadView(MEMORY_MAPPED_VIEW_ADDRESS);
 
 impl Drop for ReadView {
     fn drop(&mut self) {
-        unsafe { UnmapViewOfFile(self.0); }
+        unsafe {
+            UnmapViewOfFile(self.0);
+        }
     }
 }
 
@@ -103,7 +190,9 @@ impl Drop for ReadView {
 fn snapshot(names: &[&str], limit: usize, header: usize) -> Option<Vec<u8>> {
     let handle = open_readonly_mapping(names)?;
     let raw = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-    unsafe { CloseHandle(handle); }
+    unsafe {
+        CloseHandle(handle);
+    }
     if raw.Value.is_null() {
         return None;
     }
@@ -137,15 +226,145 @@ fn snapshot(names: &[&str], limit: usize, header: usize) -> Option<Vec<u8>> {
 }
 
 fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(offset..)?.get(..4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        buf.get(offset..)?.get(..4)?.try_into().ok()?,
+    ))
 }
 
-fn try_read_hwinfo() -> Option<ExternalSensorReadings> {
-    let buf = snapshot(&["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"], 8 * 1024 * 1024, 44)?;
-    parse_hwinfo(&buf)
+/// Only producers with a documented poll timestamp participate. A constant
+/// temperature alone never implies that a shared memory source has stalled.
+fn fresh(stamp: u64, now: u64) -> bool {
+    stamp != 0 && stamp <= now.saturating_add(5) && now.saturating_sub(stamp) <= 30
+}
+fn utc() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
+pub const SENSOR_FIELDS: &[(&str, &str, &[&str])] = &[
+    (
+        "cpu_temp_c",
+        "cpu_temp",
+        &[
+            "HWiNFO64",
+            "AIDA64",
+            "MSI Afterburner",
+            "LibreHardwareMonitor",
+        ],
+    ),
+    (
+        "cpu_power_w",
+        "cpu_power",
+        &[
+            "HWiNFO64",
+            "AIDA64",
+            "MSI Afterburner",
+            "LibreHardwareMonitor",
+        ],
+    ),
+    (
+        "cpu_fan_rpm",
+        "cpu_fan",
+        &["HWiNFO64", "AIDA64", "LibreHardwareMonitor"],
+    ),
+    (
+        "pump_rpm",
+        "pump_rpm",
+        &["HWiNFO64", "AIDA64", "LibreHardwareMonitor"],
+    ),
+    (
+        "gpu_temp_c",
+        "gpu_temp",
+        &["HWiNFO64", "MSI Afterburner", "LibreHardwareMonitor"],
+    ),
+    (
+        "gpu_usage_pct",
+        "gpu_usage",
+        &["MSI Afterburner", "LibreHardwareMonitor"],
+    ),
+    (
+        "gpu_hotspot_c",
+        "gpu_hotspot",
+        &[
+            "HWiNFO64",
+            "AIDA64",
+            "MSI Afterburner",
+            "LibreHardwareMonitor",
+        ],
+    ),
+    (
+        "ssd_temp_c",
+        "ssd_temp",
+        &["HWiNFO64", "LibreHardwareMonitor"],
+    ),
+    ("game_fps", "fps", &["MSI Afterburner"]),
+];
+
+pub fn valid_source(value: &str) -> bool {
+    if matches!(
+        value,
+        "HWiNFO64" | "AIDA64" | "MSI Afterburner" | "LibreHardwareMonitor"
+    ) {
+        return true;
+    }
+    value.strip_prefix("HWiNFO64#").is_some_and(|id| {
+        id.len() == 24
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())
+    })
+}
+
+// Bind by the producer's sensor ID + instance + reading ID. Array positions
+// can change after devices are removed or the producer restarts.
+fn hw_binding(buf: &[u8], row: &[u8]) -> Option<String> {
+    let base = read_u32_le(buf, 20)? as usize;
+    let stride = read_u32_le(buf, 24)? as usize;
+    let index = read_u32_le(row, 4)? as usize;
+    if base < 44 || stride < 8 || index >= read_u32_le(buf, 28)? as usize {
+        return None;
+    }
+    let sensor = buf
+        .get(base.checked_add(index.checked_mul(stride)?)?..)?
+        .get(..8)?;
+    Some(format!(
+        "HWiNFO64#{:08X}{:08X}{:08X}",
+        read_u32_le(sensor, 0)?,
+        read_u32_le(sensor, 4)?,
+        read_u32_le(row, 8)?
+    ))
+}
+
+fn try_read_hwinfo(preferences: &SourcePreferences) -> Option<ExternalSensorReadings> {
+    let buf = snapshot(
+        &["Global\\HWiNFO_SENS_SM2", "Local\\HWiNFO_SENS_SM2"],
+        8 * 1024 * 1024,
+        44,
+    )?;
+    if read_u32_le(&buf, 0)? != 0x5369_5748 {
+        return None;
+    }
+    let timestamp = u64::from_le_bytes(buf.get(12..20)?.try_into().ok()?);
+    if !fresh(timestamp, utc()) {
+        return Some(ExternalSensorReadings {
+            stale: vec!["HWiNFO64"],
+            ..Default::default()
+        });
+    }
+    parse_hwinfo_selected(&buf, preferences)
+}
+
+#[cfg(test)]
 fn parse_hwinfo(buf: &[u8]) -> Option<ExternalSensorReadings> {
+    parse_hwinfo_selected(buf, &Default::default())
+}
+
+fn parse_hwinfo_selected(
+    buf: &[u8],
+    preferences: &SourcePreferences,
+) -> Option<ExternalSensorReadings> {
     if read_u32_le(buf, 0)? != 0x5369_5748 {
         return None;
     }
@@ -169,33 +388,51 @@ fn parse_hwinfo(buf: &[u8]) -> Option<ExternalSensorReadings> {
             continue;
         }
 
-        if sensor_type == 1 && value > 0.0 && value < 130.0 {
-            if out.cpu_temp_c.is_none()
-                && (matches_cpu_temp_label(&orig) || matches_cpu_temp_label(&user))
-            {
-                out.cpu_temp_c = Some(value);
-            } else if out.gpu_hotspot_c.is_none()
-                && (matches_gpu_hotspot_label(&orig)
-                    || matches_gpu_hotspot_label(&user))
-            {
-                out.gpu_hotspot_c = Some(value);
+        macro_rules! choose {
+            ($field:ident,$value:expr) => {{
+                let key = stringify!($field);
+                let id = hw_binding(buf, row);
+                if let Some(ref name) = id {
+                    if out.choices.len() < 64 {
+                        out.choices.push((key, name.clone()));
+                    }
+                }
+                if out.$field.is_none()
+                    || id
+                        .as_ref()
+                        .is_some_and(|name| preferences.get(key) == Some(name))
+                {
+                    out.$field = Some($value);
+                    if let Some(name) = id {
+                        out.selected.retain(|(k, _)| *k != key);
+                        out.selected.push((key, name));
+                    }
+                }
+            }};
+        }
+        let either = |f: fn(&str) -> bool| f(&orig) || f(&user);
+        if sensor_type == 1 && value > 0. && value < 130. {
+            if either(|s| {
+                s.contains("drive temperature") || s.contains("ssd temp") || s.contains("nvme temp")
+            }) {
+                choose!(ssd_temp_c, value);
+            } else if either(matches_cpu_temp_label) {
+                choose!(cpu_temp_c, value);
+            } else if either(matches_gpu_hotspot_label) {
+                choose!(gpu_hotspot_c, value);
+            } else if either(|s| s == "gpu temperature" || s == "gpu core temperature") {
+                choose!(gpu_temp_c, value);
             }
-        } else if sensor_type == 5 && value >= 0.0 && value < 1000.0 {
-            if out.cpu_power_w.is_none()
-                && (matches_cpu_power_label(&orig)
-                    || matches_cpu_power_label(&user))
-            {
-                out.cpu_power_w = Some(value);
-            }
-        } else if sensor_type == 3 && value >= 0.0 && value < 15000.0 {
-            if out.pump_rpm.is_none()
-                && (matches_pump_label(&orig) || matches_pump_label(&user))
-            {
-                out.pump_rpm = Some(value.round() as u32);
-            } else if out.cpu_fan_rpm.is_none()
-                && (orig.contains("cpu") || user.contains("cpu"))
-            {
-                out.cpu_fan_rpm = Some(value.round() as u32);
+        } else if sensor_type == 5
+            && (0.0..1000.).contains(&value)
+            && either(matches_cpu_power_label)
+        {
+            choose!(cpu_power_w, value);
+        } else if sensor_type == 3 && (0.0..15000.).contains(&value) {
+            if either(matches_pump_label) {
+                choose!(pump_rpm, value.round() as u32);
+            } else if either(|s| s.contains("cpu")) {
+                choose!(cpu_fan_rpm, value.round() as u32);
             }
         }
     }
@@ -203,7 +440,11 @@ fn parse_hwinfo(buf: &[u8]) -> Option<ExternalSensorReadings> {
 }
 
 fn try_read_aida64() -> Option<ExternalSensorReadings> {
-    let buf = snapshot(&["AIDA64_SensorValues", "Global\\AIDA64_SensorValues"], 65_536, 0)?;
+    let buf = snapshot(
+        &["AIDA64_SensorValues", "Global\\AIDA64_SensorValues"],
+        65_536,
+        0,
+    )?;
     let end = buf.iter().position(|&b| b == 0)?;
     parse_aida64_xml(&String::from_utf8_lossy(&buf[..end]))
 }
@@ -228,8 +469,12 @@ pub fn parse_aida64_xml(xml: &str) -> Option<ExternalSensorReadings> {
             let body = &after[..end];
             cursor = &after[end + close.len()..];
 
-            let id = extract_xml_tag(body, "id").unwrap_or("").to_ascii_uppercase();
-            let label = extract_xml_tag(body, "label").unwrap_or("").to_ascii_lowercase();
+            let id = extract_xml_tag(body, "id")
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let label = extract_xml_tag(body, "label")
+                .unwrap_or("")
+                .to_ascii_lowercase();
             let Some(val_str) = extract_xml_tag(body, "value") else {
                 continue;
             };
@@ -244,8 +489,10 @@ pub fn parse_aida64_xml(xml: &str) -> Option<ExternalSensorReadings> {
             match tag {
                 "temp" if value > 0.0 && value < 130.0 => {
                     if out.cpu_temp_c.is_none()
-                        && (matches!(id.as_str(), "TCPUPKG" | "TCPUDIODE" | "TCPU" | "TCPU1" | "TCCD1")
-                            || label.contains("tctl")
+                        && (matches!(
+                            id.as_str(),
+                            "TCPUPKG" | "TCPUDIODE" | "TCPU" | "TCPU1" | "TCCD1"
+                        ) || label.contains("tctl")
                             || label.contains("tdie")
                             || label.contains("cpu package")
                             || label.contains("cpu diode")
@@ -259,7 +506,7 @@ pub fn parse_aida64_xml(xml: &str) -> Option<ExternalSensorReadings> {
                         out.gpu_hotspot_c = Some(value);
                     }
                 }
-                "pwr" if value >= 0.0 && value < 1000.0 => {
+                "pwr" if (0.0..1000.0).contains(&value) => {
                     if out.cpu_power_w.is_none()
                         && (matches!(id.as_str(), "PCPU" | "PCPUPKG")
                             || matches_cpu_power_label(&label))
@@ -267,15 +514,13 @@ pub fn parse_aida64_xml(xml: &str) -> Option<ExternalSensorReadings> {
                         out.cpu_power_w = Some(value);
                     }
                 }
-                "fan" if value >= 0.0 && value < 15000.0 => {
+                "fan" if (0.0..15000.0).contains(&value) => {
                     if out.pump_rpm.is_none()
                         && (matches!(id.as_str(), "FPUMP" | "FWATER" | "FAIO")
                             || matches_pump_label(&label))
                     {
                         out.pump_rpm = Some(value.round() as u32);
-                    } else if out.cpu_fan_rpm.is_none()
-                        && (id == "FCPU" || label.contains("cpu"))
-                    {
+                    } else if out.cpu_fan_rpm.is_none() && (id == "FCPU" || label.contains("cpu")) {
                         out.cpu_fan_rpm = Some(value.round() as u32);
                     }
                 }
@@ -301,7 +546,20 @@ fn extract_xml_tag<'a>(body: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 fn try_read_afterburner() -> Option<ExternalSensorReadings> {
-    let buf = snapshot(&["MAHMSharedMemory", "Global\\MAHMSharedMemory"], 1024 + 512 * 4096, 20)?;
+    let buf = snapshot(
+        &["MAHMSharedMemory", "Global\\MAHMSharedMemory"],
+        1024 + 512 * 4096,
+        24,
+    )?;
+    if read_u32_le(&buf, 0)? != 0x4D41_484D {
+        return None;
+    }
+    if read_u32_le(&buf, 8)? >= 24 && !fresh(read_u32_le(&buf, 20)?.into(), utc()) {
+        return Some(ExternalSensorReadings {
+            stale: vec!["MSI Afterburner"],
+            ..Default::default()
+        });
+    }
     parse_mahm_buffer(&buf)
 }
 
@@ -352,9 +610,15 @@ pub fn parse_mahm_buffer(buf: &[u8]) -> Option<ExternalSensorReadings> {
             continue;
         }
 
-        if name == "cpu temperature" && val > 0.0 && val < 130.0 {
+        if matches!(name.as_str(), "framerate" | "frame rate") && (0.0..=2000.).contains(&val) {
+            out.game_fps = Some(val.round() as u32);
+        } else if name == "gpu temperature" && (0.0..130.).contains(&val) {
+            out.gpu_temp_c.get_or_insert(val);
+        } else if name == "gpu usage" && (0.0..=100.).contains(&val) {
+            out.gpu_usage_pct.get_or_insert(val);
+        } else if name == "cpu temperature" && val > 0.0 && val < 130.0 {
             out.cpu_temp_c = Some(val);
-        } else if name == "cpu power" && val >= 0.0 && val < 1000.0 {
+        } else if name == "cpu power" && (0.0..1000.0).contains(&val) {
             out.cpu_power_w = Some(val);
         } else if matches_gpu_hotspot_label(&name) && val > 0.0 && val < 130.0 {
             out.gpu_hotspot_c = Some(val);
@@ -365,7 +629,11 @@ pub fn parse_mahm_buffer(buf: &[u8]) -> Option<ExternalSensorReadings> {
 }
 
 fn try_read_lhm_json() -> Option<ExternalSensorReadings> {
-    let buf = snapshot(&["Global\\LHM_SharedMemory", "Local\\LHM_SharedMemory"], 65_540, 4)?;
+    let buf = snapshot(
+        &["Global\\LHM_SharedMemory", "Local\\LHM_SharedMemory"],
+        65_540,
+        4,
+    )?;
     parse_lhm_mapping(&buf)
 }
 
@@ -380,14 +648,22 @@ fn parse_lhm_mapping(buf: &[u8]) -> Option<ExternalSensorReadings> {
         let value = obj.get(key)?.as_f64()? as f32;
         value.is_finite().then_some(value)
     };
-    let rpm = |key: &str| u32::try_from(obj.get(key)?.as_u64()?).ok();
+    let rpm = |key: &str| {
+        u32::try_from(obj.get(key)?.as_u64()?)
+            .ok()
+            .filter(|v| *v < 15000)
+    };
     Some(ExternalSensorReadings {
         source: Some("LibreHardwareMonitor"),
-        cpu_temp_c: number("cpu_temp"),
-        cpu_power_w: number("cpu_power"),
+        gpu_temp_c: number("gpu_temp").filter(|v| (0.0..130.0).contains(v)),
+        gpu_usage_pct: number("gpu_usage").filter(|v| (0.0..=100.0).contains(v)),
+        cpu_temp_c: number("cpu_temp").filter(|v| (0.0..130.0).contains(v)),
+        cpu_power_w: number("cpu_power").filter(|v| (0.0..1000.).contains(v)),
         cpu_fan_rpm: rpm("cpu_fan_rpm"),
         pump_rpm: rpm("pump_rpm"),
-        gpu_hotspot_c: number("gpu_hotspot"),
+        gpu_hotspot_c: number("gpu_hotspot").filter(|v| (0.0..130.).contains(v)),
+        ssd_temp_c: number("ssd_temp").filter(|v| (0.0..130.).contains(v)),
+        ..Default::default()
     })
 }
 
@@ -418,7 +694,24 @@ fn try_read_lhm_http_throttled() -> Option<ExternalSensorReadings> {
     }
 
     let mut resp = Vec::with_capacity(32 * 1024);
-    let _ = stream.take(2 * 1024 * 1024).read_to_end(&mut resp);
+    let start = Instant::now();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if start.elapsed() > LHM_HTTP_IO_TIMEOUT {
+            return None;
+        }
+        let count = stream.read(&mut chunk).ok()?;
+        if count == 0 {
+            break;
+        }
+        if resp.len() + count > 2 * 1024 * 1024 {
+            return None;
+        }
+        resp.extend_from_slice(&chunk[..count]);
+    }
+    if !resp.starts_with(b"HTTP/1.0 200 ") && !resp.starts_with(b"HTTP/1.1 200 ") {
+        return None;
+    }
     let body_start = resp
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -444,6 +737,10 @@ pub fn parse_lhm_http_json(json_str: &str) -> Option<ExternalSensorReadings> {
         || out.cpu_power_w.is_some()
         || out.cpu_fan_rpm.is_some()
         || out.pump_rpm.is_some()
+        || out.ssd_temp_c.is_some()
+        || out.gpu_temp_c.is_some()
+        || out.gpu_usage_pct.is_some()
+        || out.ssd_temp_c.is_some()
         || out.gpu_hotspot_c.is_some()
     {
         out.source = Some("LibreHardwareMonitor");
@@ -457,28 +754,41 @@ fn walk_lhm_node(node: &serde_json::Value, section: &str, out: &mut ExternalSens
     let text = node.get("Text").and_then(|v| v.as_str()).unwrap_or("");
     let lower = text.to_ascii_lowercase();
     let cur_section = match lower.as_str() {
-        "temperatures" | "powers" | "fans" => lower.as_str(),
+        "temperatures" | "powers" | "fans" | "load" => lower.as_str(),
         _ => section,
     };
 
     if let Some(val_str) = node.get("Value").and_then(|v| v.as_str()) {
         if let Some(val) = parse_leading_f32(val_str) {
             match cur_section {
+                "load"
+                    if (0.0..=100.0).contains(&val)
+                        && matches!(lower.as_str(), "gpu core" | "gpu load") =>
+                {
+                    out.gpu_usage_pct.get_or_insert(val);
+                }
                 "temperatures" if val > 0.0 && val < 130.0 => {
-                    if out.cpu_temp_c.is_none() && matches_cpu_temp_label(&lower) {
+                    if lower.contains("ssd temp")
+                        || lower.contains("nvme temp")
+                        || lower == "drive temperature"
+                    {
+                        out.ssd_temp_c.get_or_insert(val);
+                    } else if lower == "gpu core" || lower == "gpu temperature" {
+                        out.gpu_temp_c.get_or_insert(val);
+                    } else if out.cpu_temp_c.is_none() && matches_cpu_temp_label(&lower) {
                         out.cpu_temp_c = Some(val);
                     } else if out.gpu_hotspot_c.is_none() && matches_gpu_hotspot_label(&lower) {
                         out.gpu_hotspot_c = Some(val);
                     }
                 }
-                "powers" if val >= 0.0 && val < 1000.0 => {
+                "powers" if (0.0..1000.0).contains(&val) => {
                     if out.cpu_power_w.is_none()
                         && (lower == "package" || matches_cpu_power_label(&lower))
                     {
                         out.cpu_power_w = Some(val);
                     }
                 }
-                "fans" if val >= 0.0 && val < 15000.0 => {
+                "fans" if (0.0..15000.0).contains(&val) => {
                     if out.pump_rpm.is_none() && matches_pump_label(&lower) {
                         out.pump_rpm = Some(val.round() as u32);
                     } else if out.cpu_fan_rpm.is_none() && lower.contains("cpu") {
@@ -618,5 +928,95 @@ mod tests {
         assert_eq!(r.cpu_power_w, Some(48.2));
         assert_eq!(r.pump_rpm, Some(2400));
         assert_eq!(r.cpu_fan_rpm, Some(980));
+    }
+}
+
+#[test]
+fn explicit_source_overrides_only_requested_fields() {
+    let prefs = SourcePreferences::from([("cpu_temp_c".into(), "AIDA64".into())]);
+    for present in [true, false, true] {
+        let mut values = ExternalSensorReadings::default();
+        values.merge(
+            ExternalSensorReadings {
+                source: Some("HWiNFO64"),
+                cpu_temp_c: Some(41.),
+                pump_rpm: Some(1800),
+                ..Default::default()
+            },
+            &prefs,
+        );
+        if present {
+            values.merge(
+                ExternalSensorReadings {
+                    source: Some("AIDA64"),
+                    cpu_temp_c: Some(48.),
+                    pump_rpm: Some(900),
+                    ..Default::default()
+                },
+                &prefs,
+            );
+        }
+        assert_eq!(values.cpu_temp_c, Some(if present { 48. } else { 41. }));
+        assert_eq!(values.pump_rpm, Some(1800));
+        assert_eq!(values.sources.len(), 2);
+    }
+}
+
+#[test]
+fn poll_expiry_and_recovery() {
+    assert!(fresh(70, 100));
+    assert!(!fresh(69, 100));
+    assert!(!fresh(106, 100));
+    assert!(!fresh(0, 100));
+    assert!(fresh(101, 101));
+    let mut out = ExternalSensorReadings::default();
+    out.merge(
+        ExternalSensorReadings {
+            stale: vec!["HWiNFO64"],
+            ..Default::default()
+        },
+        &Default::default(),
+    );
+    out.merge(
+        parse_aida64_xml("<temp><label>CPU</label><value>52</value></temp>").unwrap(),
+        &Default::default(),
+    );
+    assert_eq!(out.cpu_temp_c, Some(52.));
+    assert_eq!(out.stale, ["HWiNFO64"]);
+}
+
+#[test]
+fn hwinfo_identical_labels_survive_row_reordering() {
+    let mut buf = vec![0u8; 60 + 292 * 2];
+    for (i, n) in [
+        (0, 0x5369_5748u32),
+        (20, 44),
+        (24, 8),
+        (28, 2),
+        (32, 60),
+        (36, 292),
+        (40, 2),
+        (44, 71),
+        (52, 72),
+    ] {
+        buf[i..i + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    for i in 0..2 {
+        let row = &mut buf[60 + 292 * i..];
+        row[0] = 1;
+        row[4] = i as u8;
+        row[8] = 5;
+        row[12..29].copy_from_slice(b"Drive Temperature");
+        row[284..292].copy_from_slice(&(45. + i as f64).to_le_bytes());
+    }
+    let air = parse_hwinfo(&buf).unwrap();
+    assert_eq!(air.ssd_temp_c, Some(45.));
+    let id = air.choices[1].1.clone();
+    assert!(valid_source(&id));
+    let prefs = SourcePreferences::from([("ssd_temp_c".into(), id)]);
+    for _ in 0..2 {
+        let chosen = parse_hwinfo_selected(&buf, &prefs).unwrap();
+        assert_eq!(chosen.ssd_temp_c, Some(46.));
+        buf[60..].rotate_left(292);
     }
 }

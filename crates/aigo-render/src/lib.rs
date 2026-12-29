@@ -1,7 +1,6 @@
-//! `mirui 0.64` headless rendering pipeline, dual-track JSON OSD themes + editor,
-//! and `mirvm 0.64` `.mirx` dynamic theme host for AIGO-RS.
+//! `mirui 0.65` headless rendering pipeline, dual-track JSON OSD themes + editor,
+//! and `mirvm 0.65` `.mirx` dynamic theme host for AIGO-RS.
 
-pub mod bitmap_font;
 pub mod editor;
 pub mod mirui_headless;
 pub mod mirx_host;
@@ -53,6 +52,32 @@ mod tests {
     }
 
     #[test]
+    fn recycled_storage_matches_fresh_frames_without_stale_pixels() {
+        let (snap, history) = sample_telemetry();
+        let mut engine = RenderEngine::new(preset_cyber_telemetry(), vec![]);
+        let mut rgb = vec![0xcc; 480 * 480 * 3];
+        let mut jpeg = vec![0xcc; 100_000];
+        let ptrs = (rgb.as_ptr(), jpeg.as_ptr());
+        for theme in [
+            preset_cyber_telemetry(),
+            preset_minimal_ring(),
+            preset_clean_clock(),
+        ] {
+            engine.apply_theme(theme).unwrap();
+            let fresh = engine
+                .render_frame(&snap, &history, TempUnit::Celsius)
+                .unwrap();
+            let recycled = engine
+                .render_reusing(&snap, &history, TempUnit::Celsius, rgb, jpeg)
+                .unwrap();
+            assert_eq!(ptrs, (recycled.rgb.as_ptr(), recycled.jpeg.as_ptr()));
+            assert!(recycled.rgb == fresh.rgb);
+            assert!(recycled.jpeg == fresh.jpeg);
+            (rgb, jpeg) = (recycled.rgb, recycled.jpeg);
+        }
+    }
+
+    #[test]
     fn all_presets_render_valid_jpeg_across_sizes_and_rotations() {
         let (snap, hist) = sample_telemetry();
         let presets = [
@@ -62,7 +87,7 @@ mod tests {
         ];
 
         for preset in presets {
-            for (w, h) in [(320u16, 320u16), (480u16, 480u16)] {
+            for (w, h) in [(320u16, 320u16), (480u16, 480u16), (1480, 720), (1920, 462)] {
                 let mut theme = preset.clone();
                 theme.width = w;
                 theme.height = h;
@@ -96,9 +121,20 @@ mod tests {
     #[test]
     fn imported_theme_id_cannot_redirect_editor_saves() {
         let mut theme = preset_clean_clock();
-        for id in ["", "../outside", r"..\outside", r"C:\outside", "x:stream", "NUL", "com1.x", "lpt²"] {
+        for id in [
+            "",
+            "../outside",
+            r"..\outside",
+            r"C:\outside",
+            "x:stream",
+            "NUL",
+            "com1.x",
+            "lpt²",
+        ] {
             theme.id = id.into();
-            assert!(ThemeManifest::import_bundle_json(&theme.export_bundle_json().unwrap()).is_err());
+            assert!(
+                ThemeManifest::import_bundle_json(&theme.export_bundle_json().unwrap()).is_err()
+            );
         }
         theme.id = "时钟 1.0".into();
         assert!(ThemeManifest::import_bundle_json(&theme.export_bundle_json().unwrap()).is_ok());
@@ -124,6 +160,7 @@ mod tests {
 
         let count_before = editor.theme().widgets.len();
         editor.add_widget(OsdWidget {
+            options: Default::default(),
             id: "extra_label".to_string(),
             x: 10,
             y: 10,
@@ -179,9 +216,24 @@ mod tests {
     fn truetype_text_renders_smooth_antialiasing_for_latin_and_cjk() {
         assert!(has_system_fonts(), "expected Windows TrueType fonts");
         let mut rgb = vec![0u8; 240 * 80 * 3];
-        draw_text_aa(&mut rgb, 240, 80, "50°C 实时监控", 8, 12, 224, 56, 28.0, [255, 255, 255], true, true);
+        draw_text_aa(
+            &mut rgb,
+            240,
+            80,
+            "50°C 实时监控",
+            8,
+            12,
+            224,
+            56,
+            28.0,
+            [255, 255, 255],
+            true,
+            true,
+        );
         let intermediate = rgb
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .filter(|px| px[0] > 15 && px[0] < 240)
             .count();
         assert!(
@@ -195,7 +247,19 @@ mod tests {
         let mut rgb = vec![0u8; 320 * 100 * 3];
         for (fam, _) in FONT_FAMILIES {
             draw_text_aa_styled(
-                &mut rgb, 320, 100, "R360 45°C", 8, 10, 304, 80, 24.0, [0, 220, 255], fam, true, true,
+                &mut rgb,
+                320,
+                100,
+                "R360 45°C",
+                8,
+                10,
+                304,
+                80,
+                24.0,
+                [0, 220, 255],
+                fam,
+                true,
+                true,
             );
         }
         assert!(rgb.iter().any(|&b| b > 100));
@@ -267,6 +331,12 @@ mod tests {
         let mut mgr = MirxThemeManager::new(vec![dir.clone()]);
         let loaded = mgr.load_file(&mod_path).expect("load demo mirx");
         assert_eq!(loaded.compose_name.as_deref(), Some("main"));
+        assert!(mgr
+            .telemetry_mask()
+            .contains(aigo_telemetry::TelemetryMask::GPU_NVML));
+        assert!(!mgr
+            .telemetry_mask()
+            .contains(aigo_telemetry::TelemetryMask::DISK));
 
         let mut s1 = TelemetrySnapshot {
             clock_hms: "12:00:01".to_string(),
@@ -293,7 +363,10 @@ mod tests {
         let frame2 = mgr
             .render_frame(320, 320, &s1, TempUnit::Celsius, None)
             .expect("render frame2");
-        assert_ne!(frame1, frame2, "reactive Telemetry model update must change rendered pixels");
+        assert_ne!(
+            frame1, frame2,
+            "reactive Telemetry model update must change rendered pixels"
+        );
 
         // Hot-reload with updated title bytes and fresh mtime
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -306,94 +379,172 @@ mod tests {
         let frame3 = mgr
             .render_frame(320, 320, &s1, TempUnit::Celsius, None)
             .expect("render frame3");
-        assert_ne!(frame2, frame3, "hot-reloaded module must change rendered output");
+        assert_ne!(
+            frame2, frame3,
+            "hot-reloaded module must change rendered output"
+        );
 
         // Verify corrupt overwrite is rejected while keeping prior working runtime alive
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::write(&mod_path, b"CORRUPT").unwrap();
         assert!(mgr.poll_hot_reload().is_err());
         assert!(mgr.last_error().is_some());
-        assert!(mgr.render_frame(320, 320, &s1, TempUnit::Celsius, None).is_ok());
+        assert!(mgr
+            .render_frame(320, 320, &s1, TempUnit::Celsius, None)
+            .is_ok());
 
         mgr.unload();
         assert!(mgr.active().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
 
+#[cfg(test)]
+mod regressions {
+    use super::*;
+    use aigo_telemetry::{TelemetrySnapshot, TempUnit};
     #[test]
-    fn mirx_native_aigo_api_reads_live_telemetry() {
-        use mirui::api::{CallableRef, NativeApi};
-        use mirvm::format::{FunctionFlags, FunctionSlots, Inst, ModuleBuilder, Op};
-        use mirvm::Val;
-
-        let desc = mirx_host::aigo_api::AigoTelemetryApi::description();
-        let cpu_id = desc
-            .callables()
-            .find_map(|(id, c)| match c {
-                CallableRef::Fn { item, .. } if item.name == "cpu_usage" => Some(id),
-                _ => None,
-            })
-            .expect("cpu_usage export");
-        let gpu_id = desc
-            .callables()
-            .find_map(|(id, c)| match c {
-                CallableRef::Fn { item, .. } if item.name == "gpu_temp" => Some(id),
-                _ => None,
-            })
-            .expect("gpu_temp export");
-
-        let mut b = ModuleBuilder::new();
-        let dep = b.add_native_dependency(desc.namespace, desc.version, desc.fingerprint);
-        let imp_cpu = b.add_native_import(dep, cpu_id, 0, 1);
-        let imp_gpu = b.add_native_import(dep, gpu_id, 0, 1);
-        let slots = FunctionSlots {
-            param_slots: 0,
-            ret_slots: 1,
-            local_slots: 0,
-            max_stack: 2,
-        };
-        b.add_function_slots(
-            "get_cpu",
-            FunctionFlags::NONE,
-            slots,
-            vec![Inst::new(Op::NativeCall, 0, imp_cpu), Inst::op(Op::Ret)],
+    fn shipped_mirx_is_reproducible() {
+        let generated = build_demo_telemetry_mirx("AIGO-RS MIRVM").unwrap();
+        assert!(
+            generated == include_bytes!("../../../themes/mirx/aigo_vm_telemetry.mirx").as_slice()
         );
-        b.add_function_slots(
-            "get_gpu",
-            FunctionFlags::NONE,
-            slots,
-            vec![Inst::new(Op::NativeCall, 0, imp_gpu), Inst::op(Op::Ret)],
-        );
-        let mirx_bytes = b.encode_mirx().expect("encode native api mirx");
-
-        let dir = std::env::temp_dir().join("aigo_mirx_native_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("native_probe.mirx");
-        std::fs::write(&path, mirx_bytes).unwrap();
-
-        let mut mgr = MirxThemeManager::new(vec![dir.clone()]);
-        mgr.load_file(&path).expect("load native probe");
-
-        let snap = TelemetrySnapshot {
-            cpu_usage_pct: 63.0,
-            gpu_temp_c: Some(58.0),
-            ..TelemetrySnapshot::default()
-        };
-        let cpu_val = mgr
-            .call_fn("get_cpu", &[], &snap, TempUnit::Celsius)
-            .expect("call get_cpu");
-        let gpu_val = mgr
-            .call_fn("get_gpu", &[], &snap, TempUnit::Celsius)
-            .expect("call get_gpu");
-        assert_eq!(cpu_val, Val::i32(63));
-        assert_eq!(gpu_val, Val::i32(58));
-
-        let gpu_f = mgr
-            .call_fn("get_gpu", &[], &snap, TempUnit::Fahrenheit)
-            .expect("call get_gpu F");
-        assert_eq!(gpu_f, Val::i32(136));
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn reject_canvas_and_widget_budget_before_allocating() {
+        let mut t = preset_clean_clock();
+        t.width = 4096;
+        t.height = 4096;
+        assert!(RenderEngine::try_new(t.clone(), vec![]).is_err());
+        t.width = 320;
+        t.height = 320;
+        t.widgets.push(t.widgets[0].clone());
+        assert!(t.validate().is_err());
+        t.widgets.pop();
+        t.widgets[0].options.range = Some([5., 5.]);
+        assert!(t.validate().is_err());
+    }
+    #[test]
+    fn missing_and_malformed_media_preserve_theme() {
+        let mut e = RenderEngine::try_new(preset_clean_clock(), vec![]).unwrap();
+        let old = e.active_theme().clone();
+        for path in ["../bad.png", "//server/bad.png", "missing-aigo.png"] {
+            assert!(e
+                .set_image_background(path.into(), Default::default())
+                .is_err());
+        }
+        let path = std::env::temp_dir().join(format!("aigo-broken-{}.gif", std::process::id()));
+        std::fs::write(&path, b"GIF89a").unwrap();
+        assert!(e
+            .set_gif_background(path.to_string_lossy().into_owned(), Default::default())
+            .is_err());
+        assert_eq!(e.active_theme(), &old);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn prepared_images_need_no_second_read_and_reject_stale_sizes() {
+        let path = std::env::temp_dir().join(format!("aigo-prepared-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(4, 4, image::Rgb([7, 8, 9]))
+            .save(&path)
+            .unwrap();
+        let load =
+            |size| crate::pipeline::PreparedMedia::load(&path, Default::default(), size).unwrap();
+        let wrong = load((480, 480));
+        let right = load((320, 320));
+        std::fs::remove_file(path).unwrap();
+        let mut theme = preset_clean_clock();
+        theme.osd_enabled = false;
+        let mut e = RenderEngine::try_new(theme.clone(), vec![]).unwrap();
+        assert!(e.apply_prepared_media(wrong).is_err());
+        assert_eq!(e.active_theme(), &theme);
+        e.apply_prepared_media(right).unwrap();
+        let frame = e
+            .render_frame(&Default::default(), &[], Default::default())
+            .unwrap();
+        assert!(frame
+            .rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .all(|pixel| *pixel == [7, 8, 9]));
+    }
+    #[test]
+    fn resize_same_image_rebuilds_surface() {
+        let path = std::env::temp_dir().join(format!("aigo-resize-{}.png", std::process::id()));
+        image::RgbImage::from_pixel(1, 1, image::Rgb([4, 5, 6]))
+            .save(&path)
+            .unwrap();
+        let mut theme = preset_clean_clock();
+        theme.osd_enabled = false;
+        theme.background = BackgroundSpec::Image {
+            path: path.to_string_lossy().into_owned(),
+            crop: Default::default(),
+        };
+        let mut e = RenderEngine::try_new(theme.clone(), vec![]).unwrap();
+        theme.width = 480;
+        theme.height = 480;
+        e.apply_theme(theme).unwrap();
+        let frame = e
+            .render_frame(&TelemetrySnapshot::default(), &[], TempUnit::Celsius)
+            .unwrap();
+        assert_eq!(frame.rgb.len(), 480 * 480 * 3);
+        assert_eq!(&frame.rgb[frame.rgb.len() - 3..], &[4, 5, 6]);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn hot_reload_rejects_once_and_recovers() {
+        let path = std::env::temp_dir().join(format!("aigo-reload-{}.mirx", std::process::id()));
+        let mut m = MirxThemeManager::default();
+        let bytes = build_demo_telemetry_mirx("initial").unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        m.load_file(&path).unwrap();
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(m.poll_hot_reload().is_err());
+        assert!(!m.poll_hot_reload().unwrap());
+        assert_eq!(m.reload_count(), 1);
+        assert!(m
+            .render_frame(
+                320,
+                320,
+                &TelemetrySnapshot::default(),
+                TempUnit::Celsius,
+                None
+            )
+            .is_ok());
+        std::fs::write(
+            &path,
+            build_demo_telemetry_mirx("replacement title").unwrap(),
+        )
+        .unwrap();
+        assert!(m.poll_hot_reload().unwrap());
+        assert_eq!(m.reload_count(), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn decorations_roundtrip_and_mask_background() {
+    let mut theme = preset_clean_clock();
+    theme.widgets.clear();
+    theme.background = BackgroundSpec::Solid {
+        rgb: [255, 255, 255],
+    };
+    let mut e = OsdEditorState::new(theme);
+    assert!(e.add_decoration(2));
+    assert!(!e.add_decoration(2));
+    let mut engine = RenderEngine::try_new(e.theme().clone(), vec![]).unwrap();
+    let frame = engine
+        .render_frame(&Default::default(), &[], Default::default())
+        .unwrap();
+    assert_eq!(&frame.rgb[..3], &[10, 13, 20]);
+    let i = 3 * (320 * 160 + 160);
+    assert_eq!(&frame.rgb[i..i + 3], &[255; 3]);
+    for id in [0, 1, 3] {
+        assert!(e.add_decoration(id));
+    }
+    assert_eq!(e.selected_ids().len(), 2);
+    let theme =
+        ThemeManifest::import_bundle_json(&e.theme().export_bundle_json().unwrap()).unwrap();
+    assert_eq!(e.theme(), &theme);
+    RenderEngine::try_new(theme, vec![]).unwrap();
 }

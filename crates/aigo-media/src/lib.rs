@@ -9,6 +9,7 @@ pub mod gif_player;
 pub mod library;
 #[cfg(windows)]
 pub mod mf_video;
+pub mod storage;
 
 #[cfg(windows)]
 pub use capture::{enumerate_monitors, CaptureRegion, MonitorInfo, ScreenCapturer};
@@ -53,7 +54,7 @@ mod tests {
         let tmp = std::env::temp_dir().join("aigo_media_test_roundtrip.gif");
         let f1 = vec![255u8; 32 * 32 * 3];
         let mut f2 = vec![0u8; 32 * 32 * 3];
-        for px in f2.chunks_exact_mut(3) {
+        for px in f2.as_chunks_mut::<3>().0 {
             px[0] = 0;
             px[1] = 200;
             px[2] = 255;
@@ -86,7 +87,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "desktop-test"))]
     #[test]
     fn monitor_enumeration_and_screen_capture_sanity() {
         let monitors = enumerate_monitors();

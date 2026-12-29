@@ -13,9 +13,8 @@ use aigo_proto::{
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, SP_DEVINFO_DATA,
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE,
+    DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
 };
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetHidGuid, HidD_GetManufacturerString,
@@ -215,7 +214,8 @@ impl DeviceSession for WinHidSession {
 
         if read as usize != HID_WINDOWS_REPORT_LEN || buf[0] != 0 {
             return Err(TransportError::Io(format!(
-                "invalid HID input report: length={read}, id={}", buf[0]
+                "invalid HID input report: length={read}, id={}",
+                buf[0]
             )));
         }
         let mut payload = [0u8; HID_PAYLOAD_LEN];
@@ -303,9 +303,14 @@ impl DeviceBackend for WinHidBackend {
             return Err(classify_win32_error("CreateFileW", err));
         }
 
-        let session = WinHidSession { handle, info: target.info };
+        let session = WinHidSession {
+            handle,
+            info: target.info,
+        };
         if query_identity(handle) != Some((vid, pid)) {
-            return Err(TransportError::SafetyBlocked("HID identity changed during open".into()));
+            return Err(TransportError::SafetyBlocked(
+                "HID identity changed during open".into(),
+            ));
         }
         Ok(Box::new(session))
     }
@@ -362,7 +367,9 @@ fn query_identity(handle: HANDLE) -> Option<(u16, u16)> {
         .then_some((attrs.VendorID, attrs.ProductID))
 }
 
-fn enumerate_aigo_entries(target: Option<(u16, u16)>) -> Result<Vec<EnumeratedEntry>, TransportError> {
+fn enumerate_aigo_entries(
+    target: Option<(u16, u16)>,
+) -> Result<Vec<EnumeratedEntry>, TransportError> {
     let mut hid_guid: GUID = unsafe { zeroed() };
     unsafe {
         HidD_GetHidGuid(&mut hid_guid);
@@ -417,13 +424,20 @@ fn enumerate_aigo_entries(target: Option<(u16, u16)>) -> Result<Vec<EnumeratedEn
 
         // Use aligned storage and bound the UTF-16 path to the returned buffer.
         let mut detail_buf = vec![0u32; (required_size as usize).div_ceil(4)];
-        let detail_ptr = detail_buf.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+        let detail_ptr = detail_buf
+            .as_mut_ptr()
+            .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
         let mut node: SP_DEVINFO_DATA = unsafe { zeroed() };
         node.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
         let ok = unsafe {
             (*detail_ptr).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             SetupDiGetDeviceInterfaceDetailW(
-                dev_info, &iface_data, detail_ptr, required_size, null_mut(), &mut node,
+                dev_info,
+                &iface_data,
+                detail_ptr,
+                required_size,
+                null_mut(),
+                &mut node,
             )
         };
         if ok == 0 {
@@ -433,9 +447,14 @@ fn enumerate_aigo_entries(target: Option<(u16, u16)>) -> Result<Vec<EnumeratedEn
         let mut instance = [0u16; 256];
         if unsafe {
             SetupDiGetDeviceInstanceIdW(
-                dev_info, &node, instance.as_mut_ptr(), instance.len() as u32, null_mut(),
+                dev_info,
+                &node,
+                instance.as_mut_ptr(),
+                instance.len() as u32,
+                null_mut(),
             )
-        } == 0 {
+        } == 0
+        {
             continue;
         }
         let Some(identity) = allowed_identity(&wide_to_string(&instance), target) else {
@@ -444,9 +463,14 @@ fn enumerate_aigo_entries(target: Option<(u16, u16)>) -> Result<Vec<EnumeratedEn
         let offset = std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
         let units = (required_size as usize).saturating_sub(offset) / 2;
         let raw_path = unsafe {
-            std::slice::from_raw_parts(detail_buf.as_ptr().cast::<u8>().add(offset).cast::<u16>(), units)
+            std::slice::from_raw_parts(
+                detail_buf.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                units,
+            )
         };
-        let Some(end) = raw_path.iter().position(|&c| c == 0) else { continue };
+        let Some(end) = raw_path.iter().position(|&c| c == 0) else {
+            continue;
+        };
         let path_wide = raw_path[..=end].to_vec();
         let path = wide_to_string(&path_wide);
 
@@ -626,8 +650,14 @@ mod tests {
             let mut data = [0u32; 64];
             let ok = unsafe {
                 ReadDirectoryChangesW(
-                    handle, data.as_mut_ptr().cast(), std::mem::size_of_val(&data) as u32,
-                    0, FILE_NOTIFY_CHANGE_FILE_NAME, null_mut(), &mut op, None,
+                    handle,
+                    data.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&data) as u32,
+                    0,
+                    FILE_NOTIFY_CHANGE_FILE_NAME,
+                    null_mut(),
+                    &mut op,
+                    None,
                 )
             };
             assert_ne!(ok, 0);
@@ -658,6 +688,9 @@ mod tests {
         }
         assert_eq!(opens, 0);
         assert_eq!(allowed_identity(r"HID\VID_33C3&PID_6677\1", None), None);
-        assert_eq!(allowed_identity(r"hid\vid_1d6b&pid_011d&mi_00&Col01\7", None), Some(target));
+        assert_eq!(
+            allowed_identity(r"hid\vid_1d6b&pid_011d&mi_00&Col01\7", None),
+            Some(target)
+        );
     }
 }

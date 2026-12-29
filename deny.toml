@@ -1,0 +1,9 @@
+[graph]
+targets = ["x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"]
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "Zlib", "Unicode-3.0", "IJG", "0BSD", "Unlicense"]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

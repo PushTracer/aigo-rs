@@ -2,14 +2,14 @@
 //! automatic heartbeat, and hotplug/disconnect recovery.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aigo_proto::{
-    decode_message_frame, encode_tlv_packets, find_device, is_forbidden_bootloader, Command, ConnInfo,
-    ControlRequest, ControlResponse, AIGO_VID, R360_PID, TLV_MEDIA_REALTIME_JPEG,
+    decode_message_frame, find_device, is_forbidden_bootloader, iter_tlv_packets, Command,
+    ConnInfo, ControlRequest, ControlResponse, AIGO_VID, R360_PID, TLV_MEDIA_REALTIME_JPEG,
 };
 
 use crate::error::TransportError;
@@ -49,6 +49,8 @@ pub struct ClientConfig {
     pub write_timeout: Duration,
     pub auto_enable_realtime: bool,
     pub initial_display_in_sleep: Option<bool>,
+    pub initial_brightness: Option<u8>,
+    pub initial_rotation: Option<u16>,
     pub initial_timeout_secs: Option<u32>,
 }
 
@@ -63,6 +65,8 @@ impl Default for ClientConfig {
             write_timeout: Duration::from_millis(1000),
             auto_enable_realtime: true,
             initial_display_in_sleep: None,
+            initial_brightness: None,
+            initial_rotation: None,
             initial_timeout_secs: None,
         }
     }
@@ -78,6 +82,7 @@ pub struct DeviceStatusSnapshot {
     pub frames_sent: u64,
     pub frames_dropped: u64,
     pub last_frame_ms: f64,
+    pub last_queue_ms: f64,
     pub reconnect_count: u64,
     pub last_error: Option<String>,
 }
@@ -92,6 +97,7 @@ impl Default for DeviceStatusSnapshot {
             frames_sent: 0,
             frames_dropped: 0,
             last_frame_ms: 0.0,
+            last_queue_ms: 0.,
             reconnect_count: 0,
             last_error: None,
         }
@@ -99,6 +105,7 @@ impl Default for DeviceStatusSnapshot {
 }
 
 struct ControlJob {
+    generation: u64,
     deadline: Instant,
     power_epoch: u64,
     req: ControlRequest,
@@ -150,9 +157,12 @@ struct PowerGate {
 struct SharedState {
     wake: WakeSignal,
     shutdown: AtomicBool,
+    generation: AtomicU64,
+    pending_settings: Mutex<[Option<ControlRequest>; 3]>,
     power: Mutex<PowerGate>,
     control_queue: Mutex<VecDeque<ControlJob>>,
     frame_slot: LatestFrameSlot,
+    completed_jpeg: Mutex<Vec<u8>>,
     status: Mutex<DeviceStatusSnapshot>,
     status_cv: Condvar,
 }
@@ -193,6 +203,7 @@ impl SharedState {
 
     fn fail_pending_controls(&self, err: &TransportError) {
         let mut queue = self.control_queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.generation.fetch_add(1, Ordering::AcqRel);
         while let Some(job) = queue.pop_front() {
             let _ = job.reply.send(Err(err.clone()));
         }
@@ -249,9 +260,12 @@ impl DeviceClient {
         let shared = Arc::new(SharedState {
             wake: WakeSignal::new(),
             shutdown: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            pending_settings: Mutex::new(Default::default()),
             power: Mutex::new(PowerGate::default()),
             control_queue: Mutex::new(VecDeque::new()),
             frame_slot: LatestFrameSlot::new(),
+            completed_jpeg: Mutex::default(),
             status: Mutex::new(DeviceStatusSnapshot::default()),
             status_cv: Condvar::new(),
         });
@@ -331,8 +345,10 @@ impl DeviceClient {
         if self.shared.shutdown.load(Ordering::Relaxed) {
             return Err(TransportError::WorkerStopped);
         }
+        let generation = self.shared.generation.load(Ordering::Acquire);
         let req = req.checked()?;
-        let deadline = Instant::now().checked_add(wait_limit)
+        let deadline = Instant::now()
+            .checked_add(wait_limit)
             .ok_or_else(|| TransportError::Timeout("invalid request deadline".into()))?;
         if wait_limit.is_zero() {
             return Err(TransportError::Timeout("expired before queueing".into()));
@@ -348,7 +364,13 @@ impl DeviceClient {
                 .control_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            queue.push_back(ControlJob { req, deadline, power_epoch, reply: tx });
+            queue.push_back(ControlJob {
+                generation,
+                req,
+                deadline,
+                power_epoch,
+                reply: tx,
+            });
         }
         self.shared.wake.notify();
 
@@ -381,7 +403,12 @@ impl DeviceClient {
         let result = self.send_request(req);
         // Windows may deliver wake before the USB interface returns. Only explicit
         // power intent survives a disconnect, never a timed-out raw request.
-        if resume && matches!(result, Err(TransportError::DeviceNotFound { .. } | TransportError::Disconnected(_))) {
+        if resume
+            && matches!(
+                result,
+                Err(TransportError::DeviceNotFound { .. } | TransportError::Disconnected(_))
+            )
+        {
             let mut gate = self.shared.power();
             if gate.epoch == epoch && gate.paused {
                 gate.resume_on_reconnect = true;
@@ -409,6 +436,25 @@ impl DeviceClient {
     /// Sends `POST realtimeDisplay 1` toggling realtime JPEG mode.
     pub fn set_realtime_display(&self, enable: bool) -> Result<ControlResponse, TransportError> {
         self.send_request(ControlRequest::realtime_display(0, now_ms(), enable))
+    }
+
+    /// UI desired settings survive disconnects. One pending value per field.
+    /// Raw CLI jobs never use this queue or get replayed.
+    pub fn request_setting(&self, request: ControlRequest) -> Result<(), TransportError> {
+        let request = request.checked()?;
+        let slot = match request.command {
+            Command::Timeout => 0,
+            Command::Brightness => 1,
+            Command::Rotate => 2,
+            _ => {
+                return Err(TransportError::SafetyBlocked(
+                    "not a display setting".into(),
+                ))
+            }
+        };
+        self.shared.pending_settings.lock().unwrap()[slot] = Some(request);
+        self.shared.wake.notify();
+        Ok(())
     }
 
     /// Sends `POST brightness 1` (clamped to `0..=100`).
@@ -440,10 +486,23 @@ impl DeviceClient {
     /// Submits a JPEG frame into the drop-oldest single-slot buffer (non-blocking).
     /// Ignored while streaming is paused (`power: suspend` / shutdown).
     pub fn push_jpeg(&self, jpeg: Vec<u8>, seq_sec: u8) {
+        drop(self.push_jpeg_recycling(jpeg, seq_sec));
+    }
+
+    /// Return a cleared spare only after all writes using it have finished.
+    pub fn push_jpeg_recycling(&self, mut jpeg: Vec<u8>, seq_sec: u8) -> Vec<u8> {
         let gate = self.shared.power();
         if gate.paused {
-            return;
+            jpeg.clear();
+            return jpeg;
         }
+        let spare = std::mem::take(
+            &mut *self
+                .shared
+                .completed_jpeg
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
         self.shared.frame_slot.push(FramePayload {
             jpeg,
             seq_sec,
@@ -451,6 +510,7 @@ impl DeviceClient {
         });
         drop(gate);
         self.shared.wake.notify();
+        spare
     }
 
     /// Signals the worker to exit and joins its thread cleanly.
@@ -472,8 +532,17 @@ impl Drop for DeviceClient {
 fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Arc<SharedState>) {
     let mut session: Option<Box<dyn DeviceSession>> = None;
     let mut next_seq: u32 = 1;
-    let mut timeout_request = config.initial_timeout_secs
-        .map(|seconds| ControlRequest::timeout(0, 0, seconds));
+    let mut settings = [
+        config
+            .initial_timeout_secs
+            .map(|v| ControlRequest::timeout(0, 0, v)),
+        config
+            .initial_brightness
+            .map(|v| ControlRequest::brightness(0, 0, v)),
+        config
+            .initial_rotation
+            .and_then(|v| ControlRequest::rotate(0, 0, v).ok()),
+    ];
     let mut last_heartbeat = Instant::now();
     let mut realtime_enabled = false;
     let mut want_realtime = false;
@@ -494,7 +563,8 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
                 Ok(mut sess) => {
                     let dev_info = sess.info().clone();
                     if (dev_info.vid, dev_info.pid) != (config.vid, config.pid) {
-                        let err = TransportError::SafetyBlocked("unexpected session identity".into());
+                        let err =
+                            TransportError::SafetyBlocked("unexpected session identity".into());
                         shared.update_status(|s| s.last_error = Some(err.to_string()));
                         shared.fail_pending_controls(&err);
                         break;
@@ -505,12 +575,20 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
                         s.last_error = None;
                     });
 
+                    {
+                        let mut queued = shared.pending_settings.lock().unwrap();
+                        for (slot, pending) in settings.iter_mut().zip(queued.iter_mut()) {
+                            if let Some(value) = pending.take() {
+                                *slot = Some(value)
+                            }
+                        }
+                    }
                     match perform_handshake(
                         sess.as_mut(),
                         &config,
                         &mut next_seq,
                         want_realtime,
-                        timeout_request.as_ref(),
+                        &settings,
                         &shared,
                     ) {
                         Ok((conn_info, rt_on)) => {
@@ -566,16 +644,27 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
 
         // Phase B: High-priority control queue (always drains before any frame work).
         while let Some(mut job) = shared.pop_control_job() {
+            if job.generation != shared.generation.load(Ordering::Acquire) {
+                let _ = job
+                    .reply
+                    .send(Err(TransportError::Disconnected("stale connection".into())));
+                continue;
+            }
             if Instant::now() >= job.deadline {
-                let _ = job.reply.send(Err(TransportError::Timeout("expired before dispatch".into())));
+                let _ = job.reply.send(Err(TransportError::Timeout(
+                    "expired before dispatch".into(),
+                )));
                 continue;
             }
             let cmd = job.req.command;
             let resume = cmd == Command::Power && job.req.body == br#"{"event":"resume"}"#;
-            let enable_rt = cmd == Command::RealtimeDisplay && job.req.body == br#"{"enable":true}"#;
+            let enable_rt =
+                cmd == Command::RealtimeDisplay && job.req.body == br#"{"enable":true}"#;
             let gate = *shared.power();
             if (resume && gate.epoch != job.power_epoch) || (enable_rt && gate.paused) {
-                let _ = job.reply.send(Err(TransportError::SafetyBlocked("display paused".into())));
+                let _ = job
+                    .reply
+                    .send(Err(TransportError::SafetyBlocked("display paused".into())));
                 continue;
             }
             // The worker owns the sequence space, including heartbeats and reconnects.
@@ -586,9 +675,14 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
                         shared.confirm_resume(job.power_epoch);
                     }
                     if cmd == Command::Timeout {
-                        timeout_request = Some(job.req);
+                        settings[0] = Some(job.req);
+                    } else if cmd == Command::Brightness {
+                        settings[1] = Some(job.req);
+                    } else if cmd == Command::Rotate {
+                        settings[2] = Some(job.req);
                     } else if cmd == Command::DisplayInSleep {
-                        config.initial_display_in_sleep = Some(job.req.body == br#"{"enable":true}"#);
+                        config.initial_display_in_sleep =
+                            Some(job.req.body == br#"{"enable":true}"#);
                     } else if cmd == Command::Power && !resume {
                         realtime_enabled = false;
                         want_realtime = false;
@@ -638,6 +732,36 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
             continue;
         }
 
+        // Process at most one pending setting between checks of the priority queue.
+        if !shared.power().paused && !shared.has_control_jobs() {
+            let next = shared
+                .pending_settings
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+                .find_map(|(i, slot)| slot.take().map(|v| (i, v)));
+            if let Some((i, mut req)) = next {
+                req.seq_number = take_sequence(&mut next_seq);
+                req.date_ms = now_ms();
+                match exchange_control(sess.as_mut(), &req, &config) {
+                    Ok(_) => settings[i] = Some(req),
+                    Err(err) => {
+                        shared.update_status(|s| s.last_error = Some(err.to_string()));
+                        if matches!(err, TransportError::Disconnected(_)) {
+                            settings[i] = Some(req);
+                            shared.update_status(|s| {
+                                s.state = ConnectionState::Disconnected;
+                                s.realtime_enabled = false;
+                            });
+                            shared.fail_pending_controls(&err);
+                            session = None;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         // Phase C: Periodic heartbeat (`STATE all 1 {"heartbeat":1}`).
         if last_heartbeat.elapsed() >= config.heartbeat_interval {
             let hb = ControlRequest::heartbeat(take_sequence(&mut next_seq), now_ms());
@@ -689,9 +813,13 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
         // Phase D: Low-priority latest frame slot (drop-oldest).
         let paused = shared.power().paused;
         if !paused {
-            if let Some(frame) = shared.frame_slot.take() {
+            if let Some((queued, frame)) = shared.frame_slot.take_timed() {
                 if !realtime_enabled && config.auto_enable_realtime {
-                    let req = ControlRequest::realtime_display(take_sequence(&mut next_seq), now_ms(), true);
+                    let req = ControlRequest::realtime_display(
+                        take_sequence(&mut next_seq),
+                        now_ms(),
+                        true,
+                    );
                     match exchange_control(sess.as_mut(), &req, &config) {
                         Ok(_) => {
                             want_realtime = true;
@@ -718,46 +846,52 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
                     continue;
                 }
                 let t0 = Instant::now();
-                match encode_tlv_packets(&frame.jpeg, frame.seq_sec, frame.media_type) {
-                    Ok(packets) => {
-                        let mut write_err = None;
-                        for pkt in &packets {
+                let write_err = match iter_tlv_packets(&frame.jpeg, frame.seq_sec, frame.media_type)
+                {
+                    Ok(mut packets) => packets
+                        .try_for_each(|pkt| {
                             if shared.power().paused {
-                                write_err = Some(TransportError::SafetyBlocked("display paused".into()));
-                                break;
+                                return Err(TransportError::SafetyBlocked("display paused".into()));
                             }
-                            if let Err(err) = sess.write_payload(pkt, config.write_timeout) {
-                                write_err = Some(err);
-                                break;
-                            }
-                        }
-                        if let Some(err) = write_err {
-                            if matches!(err, TransportError::Disconnected(_)) {
-                                shared.update_status(|s| {
-                                    s.state = ConnectionState::Disconnected;
-                                    s.realtime_enabled = false;
-                                    s.last_error = Some(err.to_string());
-                                });
-                                shared.fail_pending_controls(&err);
-                                session = None;
-                                shared.wake.wait_timeout(config.reconnect_interval);
-                                continue;
-                            }
-                            shared.update_status(|s| s.last_error = Some(err.to_string()));
-                        } else {
-                            frames_sent += 1;
-                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            shared.update_status(|s| {
-                                s.state = ConnectionState::Streaming;
-                                s.realtime_enabled = realtime_enabled;
-                                s.frames_sent = frames_sent;
-                                s.last_frame_ms = elapsed_ms;
-                            });
-                        }
-                    }
+                            sess.write_payload(&pkt, config.write_timeout)
+                        })
+                        .err(),
                     Err(err) => {
                         shared.update_status(|s| s.last_error = Some(err.to_string()));
+                        continue;
                     }
+                };
+                if let Some(err) = write_err {
+                    if matches!(err, TransportError::Disconnected(_)) {
+                        shared.update_status(|s| {
+                            s.state = ConnectionState::Disconnected;
+                            s.realtime_enabled = false;
+                            s.last_error = Some(err.to_string());
+                        });
+                        shared.fail_pending_controls(&err);
+                        session = None;
+                        shared.wake.wait_timeout(config.reconnect_interval);
+                        continue;
+                    }
+                    shared.update_status(|s| s.last_error = Some(err.to_string()));
+                } else {
+                    frames_sent += 1;
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let mut spare = frame.jpeg;
+                    if spare.capacity() <= 512 * 1024 {
+                        spare.clear();
+                        *shared
+                            .completed_jpeg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = spare;
+                    }
+                    shared.update_status(|s| {
+                        s.state = ConnectionState::Streaming;
+                        s.realtime_enabled = realtime_enabled;
+                        s.frames_sent = frames_sent;
+                        s.last_frame_ms = elapsed_ms;
+                        s.last_queue_ms = (t0 - queued).as_secs_f64() * 1000.;
+                    });
                 }
                 continue;
             }
@@ -781,115 +915,49 @@ fn run_worker<B: DeviceBackend>(backend: B, mut config: ClientConfig, shared: Ar
     shared.fail_pending_controls(&TransportError::WorkerStopped);
 }
 
-fn perform_handshake(
-    sess: &mut dyn DeviceSession,
-    config: &ClientConfig,
-    next_seq: &mut u32,
-    restore_realtime: bool,
-    timeout_request: Option<&ControlRequest>,
-    shared: &SharedState,
-) -> Result<(ConnInfo, bool), TransportError> {
-    let conn_req = ControlRequest::conn(take_sequence(next_seq), now_ms());
-    let conn_resp = exchange_control(sess, &conn_req, config)?;
-    let conn_info = conn_resp
-        .parse_conn_info()
-        .map_err(|e| TransportError::Io(format!("invalid ConnInfo JSON: {e}")))?;
-
-    let gate = *shared.power();
-    if !gate.paused || gate.resume_on_reconnect {
-        let power_req = ControlRequest::power_resume(take_sequence(next_seq), now_ms());
-        exchange_control(sess, &power_req, config)?;
-        shared.confirm_resume(gate.epoch);
-    } else {
-        let off = ControlRequest::realtime_display(take_sequence(next_seq), now_ms(), false);
-        exchange_control(sess, &off, config)?;
-        // A manual power-off does not change the user's sleep-display preference.
-        if let Some(keep_on) = gate.sleep_policy.or(config.initial_display_in_sleep) {
-            let sleep = ControlRequest::display_in_sleep(take_sequence(next_seq), now_ms(), keep_on);
-            exchange_control(sess, &sleep, config)?;
-        }
-        if gate.sleep_policy != Some(true) {
-            let power = ControlRequest::power_suspend(take_sequence(next_seq), now_ms());
-            exchange_control(sess, &power, config)?;
-        }
-    }
-
-    let hb_req = ControlRequest::heartbeat(take_sequence(next_seq), now_ms());
-    exchange_control(sess, &hb_req, config)?;
-
-    if let Some(en) = config.initial_display_in_sleep.filter(|_| !shared.power().paused) {
-        let sleep_req = ControlRequest::display_in_sleep(take_sequence(next_seq), now_ms(), en);
-        exchange_control(sess, &sleep_req, config)?;
-    }
-
-    if let Some(req) = timeout_request {
-        let mut tmo_req = req.clone();
-        tmo_req.seq_number = take_sequence(next_seq);
-        tmo_req.date_ms = now_ms();
-        exchange_control(sess, &tmo_req, config)?;
-    }
-
-    let rt_on = restore_realtime && !shared.power().paused;
-    if rt_on {
-        let rt_req = ControlRequest::realtime_display(take_sequence(next_seq), now_ms(), true);
-        exchange_control(sess, &rt_req, config)?;
-    }
-    Ok((conn_info, rt_on))
-}
-
-fn take_sequence(next: &mut u32) -> u32 {
-    let seq = *next;
-    *next = seq.wrapping_add(1).max(1);
-    seq
-}
-
-fn exchange_control(
-    sess: &mut dyn DeviceSession,
-    req: &ControlRequest,
-    config: &ClientConfig,
-) -> Result<ControlResponse, TransportError> {
-    let deadline = Instant::now() + config.write_timeout + config.control_timeout;
-    exchange_until(sess, req, config, deadline)
-}
-
-fn exchange_until(
-    sess: &mut dyn DeviceSession,
-    req: &ControlRequest,
-    config: &ClientConfig,
-    deadline: Instant,
-) -> Result<ControlResponse, TransportError> {
-    let tx = req.to_hid_payload()?;
-    let budget = deadline.saturating_duration_since(Instant::now());
-    if budget.is_zero() {
-        return Err(TransportError::Timeout("expired before write".into()));
-    }
-    sess.write_payload(&tx, budget.min(config.write_timeout))?;
-    let end = deadline.min(Instant::now() + config.control_timeout);
-    let timeout = || TransportError::Timeout(format!(
-        "no matching ACK for {}, device state unknown", req.command.as_str()
-    ));
-    loop {
-        let remaining = end.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(timeout());
-        }
-        let rx = sess.read_payload(remaining)?.ok_or_else(timeout)?;
-        let resp = ControlResponse::parse(&decode_message_frame(&rx)?)?;
-        if resp.ack_number != Some(req.seq_number.wrapping_add(1)) {
-            continue;
-        }
-        if resp.status_code != 200 {
-            return Err(TransportError::Io(format!(
-                "device rejected {} with status {}", req.command.as_str(), resp.status_code
-            )));
-        }
-        return Ok(resp);
-    }
-}
-
+mod control;
+use control::*;
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[test]
+fn sequence_wrap_skips_reserved_zero() {
+    let mut next = u32::MAX;
+    assert_eq!(take_sequence(&mut next), u32::MAX);
+    assert_eq!(take_sequence(&mut next), 1);
+}
+
+#[test]
+fn request_queued_by_previous_generation_never_writes() {
+    let mock = crate::mock::MockBackend::new();
+    let client = DeviceClient::spawn_with_backend(mock.clone(), Default::default()).unwrap();
+    client.wait_ready(Duration::from_secs(2)).unwrap();
+    let (reply, rx) = mpsc::channel();
+    let shared = &client.shared;
+    let generation = shared.generation.load(Ordering::Acquire);
+    shared.fail_pending_controls(&TransportError::Disconnected("previous session".into()));
+    shared.control_queue.lock().unwrap().push_back(ControlJob {
+        generation,
+        deadline: Instant::now() + Duration::from_secs(2),
+        power_epoch: 0,
+        req: ControlRequest::brightness(0, 0, 10),
+        reply,
+    });
+    shared.wake.notify();
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(Err(TransportError::Disconnected(_)))
+    ));
+    assert!(!mock
+        .state
+        .lock()
+        .unwrap()
+        .received_commands
+        .iter()
+        .any(|cmd| cmd == "brightness"));
+    client.set_brightness(20).unwrap();
 }

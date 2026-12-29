@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// Encoded image frame waiting to be sent over `DataFrameTLV`.
 #[derive(Debug, Clone)]
@@ -14,7 +15,7 @@ pub struct FramePayload {
 /// Lock-light single-slot container that always keeps the newest frame and drops stale ones.
 #[derive(Default)]
 pub struct LatestFrameSlot {
-    slot: Mutex<Option<FramePayload>>,
+    slot: Mutex<Option<(Instant, FramePayload)>>,
     pushed_total: AtomicU64,
     dropped_total: AtomicU64,
 }
@@ -29,7 +30,7 @@ impl LatestFrameSlot {
     pub fn push(&self, frame: FramePayload) -> bool {
         self.pushed_total.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        let dropped = guard.replace(frame).is_some();
+        let dropped = guard.replace((Instant::now(), frame)).is_some();
         if dropped {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
         }
@@ -38,6 +39,10 @@ impl LatestFrameSlot {
 
     /// Takes the newest pending frame if available.
     pub fn take(&self) -> Option<FramePayload> {
+        self.take_timed().map(|(_, f)| f)
+    }
+
+    pub(crate) fn take_timed(&self) -> Option<(Instant, FramePayload)> {
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
     }

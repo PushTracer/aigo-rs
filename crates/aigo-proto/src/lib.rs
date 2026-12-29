@@ -21,7 +21,10 @@ pub use frame::{
     compute_checksum, decode_message_frame, encode_message_frame, encode_message_report,
     to_windows_hid_report,
 };
-pub use tlv::{encode_tlv_packets, parse_tlv_packet, DataFrameTlvPacket, DataFrameTlvReassembler};
+pub use tlv::{
+    encode_tlv_packets, iter_tlv_packets, parse_tlv_packet, DataFrameTlvPacket,
+    DataFrameTlvReassembler,
+};
 
 #[cfg(test)]
 mod tests {
@@ -260,14 +263,20 @@ mod tests {
 
         for req in [b, r, t, d_on, d_off, m] {
             let report = req.to_hid_payload().expect("encode");
-            assert_eq!(decode_message_frame(&report).expect("decode"), req.to_payload_bytes());
+            assert_eq!(
+                decode_message_frame(&report).expect("decode"),
+                req.to_payload_bytes()
+            );
         }
 
         // Parse helpers
         assert_eq!(Method::from_str_name("post"), Some(Method::Post));
         assert_eq!(Method::from_str_name("STATE"), Some(Method::State));
         assert_eq!(Method::from_str_name("unknown"), None);
-        assert_eq!(Command::from_str_name("brightness"), Some(Command::Brightness));
+        assert_eq!(
+            Command::from_str_name("brightness"),
+            Some(Command::Brightness)
+        );
         assert_eq!(Command::from_str_name("nonexistent"), None);
 
         // Phase 1 safety allowlist blocks destructive/flashing/fan-write commands

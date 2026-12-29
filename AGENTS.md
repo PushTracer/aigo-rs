@@ -6,14 +6,14 @@
 
 ## 项目概览
 
-**AIGO-RS** 是面向 **AIGO（爱国者）/ Byyeetek** USB 一体式水冷屏的轻量原生 Rust（`mirui 0.64` + `mirvm 0.64`）控制中心，已在 **爱国者冰魄 R360**（`VID 0x1D6B / PID 0x011D`，`320×320`，嵌入式 Linux `V1.2.7`）实机验证，以约 `5.8 MB` 原生程序替代 500+ MB 的 Electron 版 `AIGO.exe`。
+**AIGO-RS** 是面向 **AIGO（爱国者）/ Byyeetek** USB 一体式水冷屏的轻量原生 Rust（`mirui 0.65` + `mirvm 0.65`）控制中心，已在 **爱国者冰魄 R360**（`VID 0x1D6B / PID 0x011D`，`320×320`，嵌入式 Linux `V1.2.7`）实机验证，以约 `11.7 MiB` 原生程序替代 500+ MB 的 Electron 版 `AIGO.exe`。
 
 ```text
 +-----------------------------------------------------------------------+
-|                         aigo-rs (4 线程架构)                           |
+|                         aigo-rs (4 核心线程及后台任务)                           |
 +-----------------+------------------+-----------------+----------------+
 | UI 主线程        | Telemetry 线程   | Render 线程     | Device IO 线程 |
-| mirui 0.64      | aigo-telemetry   | aigo-render +   | aigo-transport |
+| mirui 0.65      | aigo-telemetry   | aigo-render +   | aigo-transport |
 | SoftbufferHost  | NVML / Win32 /   | aigo-media (MF) | Overlapped HID |
 | 直出 4K RGBA    | SHM（严格只读）   | 1ms 相位锁定    | 丢旧帧槽       |
 +--------+--------+--------+---------+--------+--------+-------+--------+
@@ -29,7 +29,7 @@
 2. **传感器严格只读**：所有 CPU/GPU/水泵/风扇/温度接口必须保持**只读**，严禁写入 Super-IO、MSR、风扇控制器或发送 `fanLCDSet`。
 3. **禁止危险自动指令**：绝不自动执行 `reboot`、`recovery`、`snSet`、`mediaDelete`；`aigo-cli raw` 仅允许白名单安全指令。
 4. **视觉风格红线**：**禁止像素风 UI 与位图字体。** 统一使用平滑抗锯齿 TrueType（`ab_glyph` + Segoe UI / `msyh.ttc`）与现代黑曜石（`#0A0D14`）+ 冰青（`#00D2FF`）圆角矢量风格。
-5. **隐私保护**：绝不提交用户本地路径（如 `D:\picture\...`）、个人密钥、构建产物（`target/`）或压缩包（`*.zip`）。
+5. **隐私保护**：绝不提交用户本地路径、个人密钥、构建产物（`target/`）或压缩包（`*.zip`）。
 6. **零警告原则**：每次改动都必须保证 `powershell -ExecutionPolicy Bypass -File .\build.ps1 test --workspace` 全绿且 **0 编译器警告**。
 
 ## 工作区 Crate 地图
@@ -40,10 +40,10 @@
 | `crates/aigo-transport` | Overlapped Win32 HID I/O、`LatestFrameSlot` 丢旧帧、双优先级控制抢占、握手同步（`displayInSleep`/`timeout`）、`suspend_for_shutdown`、自动重连、`MockBackend` | `src/worker.rs`, `src/win_hid.rs`, `src/frame_slot.rs`, `src/mock.rs` |
 | `crates/aigo-telemetry` | 只读硬件遥测：`nvml.dll` 动态加载、Win32 CPU/进程 CPU%/内存/磁盘/网络/运行时间、4 源共享内存桥接（HWiNFO64/AIDA64/MSI Afterburner/LHM）、`TelemetryMask` 按需采集 | `src/model.rs`, `src/win_sysinfo.rs`, `src/nvml.rs`, `src/shared_mem.rs`, `src/worker.rs` |
 | `crates/aigo-media` | 零依赖 Windows Media Foundation 无缝循环 MP4/MOV/MKV/AVI/WMV 解码（PTS 同步、定点缩放）、图片/GIF 裁剪缩放（`CropSetting`）、GDI 抓屏、媒体库 | `src/mf_video.rs`, `src/crop.rs`, `src/library.rs`, `src/capture.rs` |
-| `crates/aigo-render` | `mirui 0.64` 无头画布、轨道 A JSON OSD 主题与编辑器（`OsdEditorState`）、轨道 B 沙箱化 `mirvm 0.64` `.mirx` 执行引擎/热重载/只读 `"aigo"` `NativeApi`、TrueType AA 文本渲染、`required_telemetry_mask()` | `src/pipeline.rs`, `src/theme.rs`, `src/editor.rs`, `src/text_render.rs`, `src/mirx_host.rs` |
+| `crates/aigo-render` | `mirui 0.65` 无头画布、轨道 A JSON OSD 主题与编辑器（`OsdEditorState`）、轨道 B 沙箱化 `mirvm 0.65` `.mirx` 执行引擎/热重载/只读 `"aigo"` `NativeApi`、TrueType AA 文本渲染、`required_telemetry_mask()` | `src/pipeline.rs`, `src/theme.rs`, `src/editor.rs`, `src/text_render.rs`, `src/mirx_host.rs` |
 | `crates/aigo-ui` | 5 标签桌面 UI（`冷头总览`/`画面裁剪`/`自由排版`/`硬件监控`/`系统与诊断`）、直出 4K HiDPI、局部直刷预览、托盘缓冲释放、`AppConfig`、三语 i18n | `src/app.rs`, `src/state.rs`, `src/config.rs`, `src/i18n.rs` |
 | `apps/aigo-cli` | 独立 CLI（设备列表、探活、亮度/旋转/超时/电源、推流基准测试、白名单 raw 指令） | `src/main.rs` |
-| `apps/aigo-rs` | 桌面主程序：4 线程 `Coordinator`、1 ms 相位锁定循环、Win32 图标/托盘/自启/文件框/锁屏与关机（`WM_ENDSESSION` + `PBT_APMSUSPEND`）、COFF `.rsrc` 构建脚本 | `src/main.rs`, `src/coordinator.rs`, `src/win_platform.rs`, `build.rs` |
+| `apps/aigo-rs` | 桌面主程序：四条核心线程及后台任务 `Coordinator`、1 ms 相位锁定循环、Win32 图标/托盘/自启/文件框/锁屏与关机（`WM_ENDSESSION` + `PBT_APMSUSPEND`）、COFF `.rsrc` 构建脚本 | `src/main.rs`, `src/coordinator.rs`, `src/win_platform.rs`, `build.rs` |
 
 ## Windows 构建、测试与运行
 
@@ -56,7 +56,7 @@ Stop-Process -Name aigo-rs -Force -ErrorAction SilentlyContinue
 # 全量单元测试（Mock HID、协议黄金向量、MF COM、.mirx 执行与热重载、2x HiDPI UI）
 powershell -ExecutionPolicy Bypass -File .\build.ps1 test --workspace
 
-# 构建优化 Release 二进制（~5.8 MB，strip=true，lto=thin）
+# 构建优化 Release 二进制（~11.7 MiB，strip=true，lto=fat）
 powershell -ExecutionPolicy Bypass -File .\build.ps1 build --release -p aigo-rs -p aigo-cli
 
 # 无设备预览导出（支持预设与 .mirx 动态主题）
@@ -122,10 +122,10 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 build --release -p aigo-rs 
 - `crates/aigo-transport`: Overlapped Win32 HID I/O, drop-oldest `LatestFrameSlot`, control preemption, handshake sync (`displayInSleep`/`timeout`), `suspend_for_shutdown`, auto-reconnect, `MockBackend`.
 - `crates/aigo-telemetry`: Read-only `nvml.dll`, Win32 CPU/process-CPU/mem/disk/net/uptime, 4-source SHM bridge (HWiNFO64/AIDA64/MSI Afterburner/LHM), `TelemetryMask` on-demand polling.
 - `crates/aigo-media`: Zero-dependency Windows Media Foundation looping MP4/MOV/MKV/AVI/WMV player (PTS-synced, fixed-point scaler), image/GIF `CropSetting`, GDI screen capture, media library.
-- `crates/aigo-render`: `mirui 0.64` headless surface, Track A JSON OSD themes + editor, Track B sandboxed `mirvm 0.64` `.mirx` execution engine + hot reload + read-only `"aigo"` `NativeApi` + TrueType AA text overlay, `required_telemetry_mask()`.
+- `crates/aigo-render`: `mirui 0.65` headless surface, Track A JSON OSD themes + editor, Track B sandboxed `mirvm 0.65` `.mirx` execution engine + hot reload + read-only `"aigo"` `NativeApi` + TrueType AA text overlay, `required_telemetry_mask()`.
 - `crates/aigo-ui`: 5-tab native desktop UI, direct RGBA8888 4K HiDPI rendering, partial-blit preview, tray backing release, `AppConfig`, `ZhCn`/`ZhTw`/`En` i18n.
 - `apps/aigo-cli`: Standalone CLI (`list`, `probe`, `brightness`, `rotate`, `timeout`, `power`, `bench`, safe `raw`).
-- `apps/aigo-rs`: 4-thread `Coordinator`, 1 ms phase-locked render loop, Win32 icon/tray/autostart/dialogs/lock-screen/shutdown (`WM_ENDSESSION` + `PBT_APMSUSPEND`), COFF `.rsrc` build script.
+- `apps/aigo-rs`: `Coordinator` with four core threads and background jobs, 1 ms phase-locked render loop, Win32 icon/tray/autostart/dialogs/lock-screen/shutdown (`WM_ENDSESSION` + `PBT_APMSUSPEND`), COFF `.rsrc` build script.
 
 ## Build & Verify (Windows GNU)
 

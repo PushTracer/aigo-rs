@@ -13,9 +13,32 @@ fn default_video_fps() -> u8 {
     24
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SceneRule {
+    pub start: u16,
+    pub end: u16,
+    pub app: Option<String>,
+    pub preset: Option<String>,
+    pub brightness: Option<u8>,
+    pub playlist: Vec<PathBuf>,
+    pub seconds: u64,
+}
+
 /// Serializable application settings stored at `%APPDATA%\aigo-rs\config.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
+    pub schema_version: u32,
+    pub auto_check_updates: bool,
+    /// Ctrl+Alt+<letter> for the three presets, in menu order. Unset by default.
+    pub preset_hotkeys: Option<[char; 3]>,
+    pub temperature_alert_c: Option<u8>,
+    pub scenes_enabled: bool,
+    pub scenes: Vec<SceneRule>,
+    pub network_adapter: Option<String>,
+    pub sensor_sources: std::collections::BTreeMap<String, String>,
+    pub gpu_id: Option<String>,
     pub language: Language,
     pub temp_unit: TempUnit,
     pub sample_rate: SampleRate,
@@ -40,6 +63,15 @@ impl Default for AppConfig {
     fn default() -> Self {
         let base = default_data_dir();
         Self {
+            schema_version: 1,
+            auto_check_updates: true,
+            preset_hotkeys: None,
+            temperature_alert_c: None,
+            scenes_enabled: false,
+            scenes: vec![],
+            network_adapter: None,
+            sensor_sources: Default::default(),
+            gpu_id: None,
             language: Language::ZhCn,
             temp_unit: TempUnit::Celsius,
             sample_rate: SampleRate::Mid,
@@ -66,24 +98,116 @@ impl AppConfig {
         default_data_dir().join("config.json")
     }
 
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut cfg: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if cfg.schema_version > 1 {
+            return Err("unsupported config version".into());
+        }
+        cfg.schema_version = 1;
+        if !matches!(cfg.rotation, 0 | 90 | 180 | 270) || cfg.brightness > 100 {
+            return Err("invalid display configuration".into());
+        }
+        if cfg
+            .temperature_alert_c
+            .is_some_and(|t| !(40..=115).contains(&t))
+        {
+            return Err("invalid temperature threshold".into());
+        }
+        if let Some(keys) = &mut cfg.preset_hotkeys {
+            for key in keys.iter_mut() {
+                key.make_ascii_uppercase();
+            }
+            if keys
+                .iter()
+                .enumerate()
+                .any(|(i, k)| !k.is_ascii_alphanumeric() || keys[..i].contains(k))
+            {
+                return Err("preset hotkeys must be distinct ASCII letters or digits".into());
+            }
+        }
+        if cfg.sensor_sources.iter().any(|(key, value)| {
+            !matches!(
+                key.as_str(),
+                "cpu_temp_c"
+                    | "cpu_power_w"
+                    | "cpu_fan_rpm"
+                    | "pump_rpm"
+                    | "gpu_hotspot_c"
+                    | "ssd_temp_c"
+                    | "game_fps"
+                    | "gpu_temp_c"
+                    | "gpu_usage_pct"
+            ) || !aigo_telemetry::shared_mem::valid_source(value)
+        }) {
+            return Err("invalid external sensor source".into());
+        }
+        if cfg.scenes.len() > 64
+            || cfg.scenes.iter().any(|s| {
+                s.start >= 1440
+                    || s.end >= 1440
+                    || s.brightness.is_some_and(|n| n > 100)
+                    || s.app
+                        .as_ref()
+                        .is_some_and(|n| n.is_empty() || n.contains(['/', char::from(92), ':']))
+                    || s.preset
+                        .as_ref()
+                        .is_some_and(|id| aigo_render::find_preset(id).is_none())
+                    || s.playlist.len() > 256
+                    || s.playlist.iter().any(|p| {
+                        !p.is_absolute()
+                            || p.to_string_lossy().starts_with([char::from(92), '/'])
+                            || aigo_media::MediaKind::from_path(p).is_none()
+                    })
+            })
+        {
+            return Err("invalid local scene".into());
+        }
+        Ok(cfg)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub fn load_or_default(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        serde_json::from_str(&text).unwrap_or_default()
+        Self::load(path).unwrap_or_else(|_| Self {
+            auto_check_updates: false,
+            ..Self::default()
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("failed to create config dir {}: {e}", parent.display()))?;
-            }
-        }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("failed to serialize config: {e}"))?;
-        fs::write(path, json).map_err(|e| format!("failed to write {}: {e}", path.display()))
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        Self::parse(&json)?;
+        aigo_media::storage::save_json(path, &json, |s| Self::parse(s).map(|_| ()))
     }
+}
+
+#[test]
+fn update_preference_migration() {
+    assert!(AppConfig::default().auto_check_updates);
+    assert!(AppConfig::parse("{}").unwrap().auto_check_updates);
+    assert!(
+        !AppConfig::parse(r#"{"auto_check_updates":false}"#)
+            .unwrap()
+            .auto_check_updates
+    );
+    assert!(AppConfig::parse(r#"{"schema_version":2}"#).is_err());
+}
+
+#[test]
+fn corrupt_settings_fail_closed() {
+    let path = std::env::temp_dir().join(format!("bad-aigo-{}.json", std::process::id()));
+    fs::write(&path, "{").unwrap();
+    let cfg = AppConfig::load_or_default(&path);
+    assert!(!cfg.auto_check_updates);
+    assert!(cfg.save(&path).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+    fs::remove_file(path).unwrap();
 }
 
 fn default_data_dir() -> PathBuf {
@@ -123,4 +247,27 @@ mod tests {
         let cfg: AppConfig = serde_json::from_str(legacy).expect("legacy config parses");
         assert_eq!(cfg.video_fps, 24);
     }
+}
+
+#[test]
+fn validates_opt_in_shortcuts() {
+    assert!(AppConfig::default().preset_hotkeys.is_none());
+    assert!(AppConfig::parse(r#"{"preset_hotkeys":["a","A","3"]}"#).is_err());
+    assert!(AppConfig::parse(r#"{"preset_hotkeys":["a","中","3"]}"#).is_err());
+    assert_eq!(
+        AppConfig::parse(r#"{"preset_hotkeys":["a","B","3"]}"#)
+            .unwrap()
+            .preset_hotkeys,
+        Some(['A', 'B', '3'])
+    );
+}
+#[test]
+fn invalid_alert_is_rejected() {
+    assert!(AppConfig::parse(r#"{"temperature_alert_c":0}"#).is_err());
+    assert_eq!(
+        AppConfig::parse(r#"{"temperature_alert_c":85}"#)
+            .unwrap()
+            .temperature_alert_c,
+        Some(85)
+    );
 }

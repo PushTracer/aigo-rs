@@ -139,3 +139,36 @@ pub fn find_device(vid: u16, pid: u16) -> Option<&'static DeviceSpec> {
         .iter()
         .find(|dev| dev.vid == vid && dev.pid == pid)
 }
+
+/// Values verified on a production device. Catalog-only PIDs have no implicit display defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayCapabilities {
+    pub size: (u16, u16),
+    pub rotations: [u16; 4],
+    pub report_len: usize,
+    pub realtime_jpeg: bool,
+    pub firmware: &'static str,
+}
+impl DeviceSpec {
+    pub fn verified_display(&self) -> Option<DisplayCapabilities> {
+        (self.vid == AIGO_VID && self.pid == crate::R360_PID).then_some(DisplayCapabilities {
+            size: (R360_WIDTH, R360_HEIGHT),
+            rotations: [0, 90, 180, 270],
+            report_len: crate::HID_WINDOWS_REPORT_LEN,
+            realtime_jpeg: true,
+            firmware: "V1.2.7",
+        })
+    }
+}
+
+#[test]
+fn only_r360_has_verified_capabilities() {
+    let mut all = KNOWN_DEVICES
+        .iter()
+        .filter_map(DeviceSpec::verified_display);
+    let spec = all.next().unwrap();
+    assert_eq!(spec.size, (320, 320));
+    assert_eq!(spec.report_len, 1025);
+    assert!(all.next().is_none());
+    assert!(find_device(BOOTLOADER_VID, BOOTLOADER_PID).is_none());
+}

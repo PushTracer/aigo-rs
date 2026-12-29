@@ -8,7 +8,7 @@ repository.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "Native mirui 0.64 desktop UI (8 routes, live R360 preview, OSD theme editor, .mirx hot-reload, i18n)."
+description = "Native mirui 0.65 desktop UI (5 tabs, live R360 preview, OSD theme editor, .mirx hot-reload, i18n)."
 
 [dependencies]
 aigo-proto = { workspace = true }
@@ -19,3 +19,6 @@ aigo-render = { workspace = true }
 mirui = { workspace = true, features = ["softbuffer"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+image.workspace = true

@@ -1,5 +1,5 @@
 //! Track B dynamic `.mirx` plugin theme manager and sandboxed execution engine
-//! powered by `mirvm 0.64` + `mirui 0.64` headless rendering.
+//! powered by `mirvm 0.65` + `mirui 0.65` headless rendering.
 //!
 //! Features:
 //! - Directory discovery for `*.mirx` modules.
@@ -7,7 +7,7 @@
 //! - Read-only `"aigo"` `NativeApi` host bridge exposing live hardware telemetry getters
 //!   (never exposes fan/pump/HID write APIs to scripts).
 //! - Automatic reactive `Telemetry` model binding (updated each frame via `set_model_field`).
-//! - Atomic mtime-based in-place hot-reload (`app.reload_module`) with fault containment
+//! - Staged hot reload in a fresh runtime with fault containment
 //!   (corrupt edits or VM traps preserve safety and fall back cleanly to Track A JSON).
 //! - Built-in [`build_demo_telemetry_mirx`] generator producing a real reactive `.mirx` theme.
 
@@ -16,14 +16,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
-use aigo_telemetry::{TelemetrySnapshot, TempUnit};
+use aigo_telemetry::{TelemetryMask, TelemetrySnapshot, TempUnit};
 use mirui::api::{CallableRef, NativeApi};
 use mirui::app::{App, HeadlessFlush, SwRendererFactory};
 use mirui::ecs::Entity;
-use mirui::surface::framebuf::FramebufSurface;
-use mirui::types::{Color, Dimension, Fixed};
 use mirui::prelude::{LayoutStyle, Position};
 use mirui::schema::prop::{PropId, PropertyEffectRole};
+use mirui::surface::framebuf::FramebufSurface;
+use mirui::types::{Color, Dimension, Fixed};
 use mirui::ui::theme::Theme;
 use mirui::ui::widgets::Text;
 use mirui::ui::{ComputedRect, FontSize, NodeOpacity, Parent, Style};
@@ -39,14 +39,17 @@ use mirvm::{
 const MIRX_FUEL_BUDGET: u32 = 100_000;
 
 thread_local! {
-    static CURRENT_TELEMETRY: RefCell<(TelemetrySnapshot, TempUnit)> =
-        RefCell::new((TelemetrySnapshot::default(), TempUnit::Celsius));
+    static CURRENT_TELEMETRY: RefCell<(TelemetrySnapshot, TempUnit,u32)> =
+        RefCell::new((TelemetrySnapshot::default(), TempUnit::Celsius,0));
 }
 
-fn with_tel<R>(f: impl FnOnce(&TelemetrySnapshot, TempUnit) -> R) -> R {
+fn with_tel(kind: TelemetryFieldKind) -> i32 {
     CURRENT_TELEMETRY.with(|cell| {
         let g = cell.borrow();
-        f(&g.0, g.1)
+        if g.2 & (1u32 << kind as u32) == 0 {
+            return -1;
+        }
+        kind.value(&g.0, g.1, 0)
     })
 }
 
@@ -57,170 +60,9 @@ fn parse_hms_part(hms: &str, idx: usize) -> i32 {
         .unwrap_or(0)
 }
 
-/// Strictly read-only `"aigo"` `NativeApi` exposed to sandboxed `.mirx` themes.
-pub mod aigo_api {
-    use super::{parse_hms_part, with_tel};
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn cpu_usage() -> i32 {
-        with_tel(|s, _| s.cpu_usage_pct.round() as i32)
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn cpu_temp() -> i32 {
-        with_tel(|s, u| {
-            s.cpu_temp_c
-                .map(|c| u.convert_from_c(c).round() as i32)
-                .unwrap_or(-1)
-        })
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn cpu_freq() -> i32 {
-        with_tel(|s, _| s.cpu_freq_mhz.unwrap_or(0) as i32)
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn gpu_temp() -> i32 {
-        with_tel(|s, u| {
-            s.gpu_temp_c
-                .map(|c| u.convert_from_c(c).round() as i32)
-                .unwrap_or(-1)
-        })
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn gpu_usage() -> i32 {
-        with_tel(|s, _| s.gpu_usage_pct.map(|v| v.round() as i32).unwrap_or(-1))
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn gpu_power() -> i32 {
-        with_tel(|s, _| s.gpu_power_w.map(|v| v.round() as i32).unwrap_or(-1))
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn gpu_freq() -> i32 {
-        with_tel(|s, _| s.gpu_freq_mhz.unwrap_or(0) as i32)
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn mem_usage() -> i32 {
-        with_tel(|s, _| s.mem_usage_pct.round() as i32)
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn disk_usage() -> i32 {
-        with_tel(|s, _| s.disk_usage_pct.round() as i32)
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn uptime_secs() -> i32 {
-        with_tel(|s, _| s.uptime_secs.min(i32::MAX as u64) as i32)
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn clock_hour() -> i32 {
-        with_tel(|s, _| parse_hms_part(&s.clock_hms, 0))
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn clock_min() -> i32 {
-        with_tel(|s, _| parse_hms_part(&s.clock_hms, 1))
-    }
-
-    #[mirui::native(namespace = "aigo", path = "")]
-    pub fn clock_sec() -> i32 {
-        with_tel(|s, _| parse_hms_part(&s.clock_hms, 2))
-    }
-
-    mirui::native_manifest! {
-        pub AigoTelemetryApi;
-        namespace = "aigo";
-        version = 1;
-        fns: [
-            cpu_usage,
-            cpu_temp,
-            cpu_freq,
-            gpu_temp,
-            gpu_usage,
-            gpu_power,
-            gpu_freq,
-            mem_usage,
-            disk_usage,
-            uptime_secs,
-            clock_hour,
-            clock_min,
-            clock_sec,
-        ];
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum TelemetryFieldKind {
-    CpuUsage,
-    CpuTemp,
-    CpuFreq,
-    GpuTemp,
-    GpuUsage,
-    GpuPower,
-    GpuFreq,
-    MemUsage,
-    DiskUsage,
-    UptimeSecs,
-    ClockHour,
-    ClockMin,
-    ClockSec,
-    FrameTick,
-}
-
-impl TelemetryFieldKind {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "cpu_usage" => Some(Self::CpuUsage),
-            "cpu_temp" => Some(Self::CpuTemp),
-            "cpu_freq" => Some(Self::CpuFreq),
-            "gpu_temp" => Some(Self::GpuTemp),
-            "gpu_usage" => Some(Self::GpuUsage),
-            "gpu_power" => Some(Self::GpuPower),
-            "gpu_freq" => Some(Self::GpuFreq),
-            "mem_usage" => Some(Self::MemUsage),
-            "disk_usage" => Some(Self::DiskUsage),
-            "uptime_secs" => Some(Self::UptimeSecs),
-            "clock_hour" => Some(Self::ClockHour),
-            "clock_min" => Some(Self::ClockMin),
-            "clock_sec" => Some(Self::ClockSec),
-            "frame_tick" => Some(Self::FrameTick),
-            _ => None,
-        }
-    }
-
-    fn value(self, snap: &TelemetrySnapshot, unit: TempUnit, frame_tick: i32) -> i32 {
-        match self {
-            Self::CpuUsage => snap.cpu_usage_pct.round() as i32,
-            Self::CpuTemp => snap
-                .cpu_temp_c
-                .map(|c| unit.convert_from_c(c).round() as i32)
-                .unwrap_or(-1),
-            Self::CpuFreq => snap.cpu_freq_mhz.unwrap_or(0) as i32,
-            Self::GpuTemp => snap
-                .gpu_temp_c
-                .map(|c| unit.convert_from_c(c).round() as i32)
-                .unwrap_or(-1),
-            Self::GpuUsage => snap.gpu_usage_pct.map(|v| v.round() as i32).unwrap_or(-1),
-            Self::GpuPower => snap.gpu_power_w.map(|v| v.round() as i32).unwrap_or(-1),
-            Self::GpuFreq => snap.gpu_freq_mhz.unwrap_or(0) as i32,
-            Self::MemUsage => snap.mem_usage_pct.round() as i32,
-            Self::DiskUsage => snap.disk_usage_pct.round() as i32,
-            Self::UptimeSecs => snap.uptime_secs.min(i32::MAX as u64) as i32,
-            Self::ClockHour => parse_hms_part(&snap.clock_hms, 0),
-            Self::ClockMin => parse_hms_part(&snap.clock_hms, 1),
-            Self::ClockSec => parse_hms_part(&snap.clock_hms, 2),
-            Self::FrameTick => frame_tick,
-        }
-    }
-}
-
+mod bindings;
+pub use bindings::aigo_api;
+use bindings::TelemetryFieldKind;
 struct MirxRuntimeState {
     app: App<FramebufSurface<HeadlessFlush>, SwRendererFactory>,
     root: Entity,
@@ -231,13 +73,22 @@ struct MirxRuntimeState {
     telemetry_binding: Option<(ModelSlotId, Vec<(u16, TelemetryFieldKind)>)>,
     last_tick_at: Instant,
     frame_tick: i32,
+    mask: TelemetryMask,
+    allowed: u32,
 }
 
 impl MirxRuntimeState {
     fn new(width: u16, height: u16) -> Result<Self, String> {
         let mut app = App::headless(width, height);
         let vm = VmRuntime::new()
-            .with_fuel(MIRX_FUEL_BUDGET)
+            .with_vm_limits(mirvm::VmLimits {
+                fuel_per_callback: MIRX_FUEL_BUDGET,
+                predecode_instructions: 16_384,
+                string_bytes: 32 * 1024,
+                heap_bytes: 16 * 1024,
+                asset_bytes: 2 * 1024 * 1024,
+                ..mirvm::VmLimits::desktop()
+            })
             .with_native_api::<aigo_api::AigoTelemetryApi>()
             .map_err(|e| format!("failed to register read-only aigo NativeApi: {e:?}"))?;
         app.world.insert_resource(vm);
@@ -262,6 +113,8 @@ impl MirxRuntimeState {
             telemetry_binding: None,
             last_tick_at: Instant::now(),
             frame_tick: 0,
+            mask: TelemetryMask::ALL,
+            allowed: u32::MAX,
         })
     }
 
@@ -290,14 +143,23 @@ impl MirxRuntimeState {
 
     fn bind_telemetry_model(&mut self, module_id: ModuleId) {
         let binding = self.app.world.resource::<VmRuntime>().and_then(|rt| {
-            let slot_id = rt
-                .find_model_slot(module_id, "Telemetry")
+            let declared = rt.find_model_slot(module_id, "AigoTelemetryV1");
+            let slot_id = declared
+                .or_else(|| rt.find_model_slot(module_id, "Telemetry"))
                 .or_else(|| rt.find_model_slot(module_id, "AigoTelemetry"))?;
             let slot = rt.get_model_slot(slot_id)?;
             let mut fields = Vec::new();
             for (idx, field) in slot.fields.iter().enumerate() {
                 if let Some(kind) = TelemetryFieldKind::from_name(&field.name) {
                     fields.push((idx as u16, kind));
+                }
+            }
+            if declared.is_some() {
+                self.mask = TelemetryMask::NONE;
+                self.allowed = 0;
+                for &(_, kind) in &fields {
+                    self.mask |= kind.mask();
+                    self.allowed |= 1u32 << kind as u32;
                 }
             }
             Some((slot_id, fields))
@@ -315,19 +177,16 @@ impl MirxRuntimeState {
 
     fn push_telemetry(&mut self, snap: &TelemetrySnapshot, unit: TempUnit) -> Result<(), String> {
         CURRENT_TELEMETRY.with(|cell| {
-            *cell.borrow_mut() = (snap.clone(), unit);
+            *cell.borrow_mut() = (snap.clone(), unit, self.allowed);
         });
         let Some((slot_id, ref fields)) = self.telemetry_binding else {
             return Ok(());
         };
         for &(field_idx, kind) in fields {
             let val = kind.value(snap, unit, self.frame_tick);
-            if let Err(err) = VmRuntime::set_model_field(
-                &mut self.app.world,
-                slot_id,
-                field_idx,
-                Val::i32(val),
-            ) {
+            if let Err(err) =
+                VmRuntime::set_model_field(&mut self.app.world, slot_id, field_idx, Val::i32(val))
+            {
                 return Err(format!("mirvm telemetry field sync failed: {err}"));
             }
         }
@@ -336,7 +195,7 @@ impl MirxRuntimeState {
 }
 
 /// Discovered `.mirx` theme entry on disk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MirxThemeEntry {
     pub name: String,
     pub path: PathBuf,
@@ -362,6 +221,11 @@ pub struct MirxThemeManager {
     runtime: Option<MirxRuntimeState>,
     last_error: Option<String>,
     reload_count: u64,
+    failures: u8,
+    text_count: usize,
+    node_count: usize,
+    unavailable: bool,
+    rejected: Option<(std::time::SystemTime, u64)>,
 }
 
 impl Default for MirxThemeManager {
@@ -390,6 +254,11 @@ impl MirxThemeManager {
             runtime: None,
             last_error: None,
             reload_count: 0,
+            failures: 0,
+            text_count: 0,
+            node_count: 0,
+            unavailable: false,
+            rejected: None,
         }
     }
 
@@ -401,6 +270,27 @@ impl MirxThemeManager {
         self.last_error.as_deref()
     }
 
+    pub fn telemetry_mask(&self) -> TelemetryMask {
+        self.runtime.as_ref().map_or(TelemetryMask::ALL, |r| r.mask)
+    }
+
+    pub fn paused(&self) -> bool {
+        self.failures >= 3
+    }
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+    pub fn text_count(&self) -> usize {
+        self.text_count
+    }
+    pub fn retry_active(&mut self) -> Result<bool, String> {
+        let Some(path) = self.active.as_ref().map(|a| a.path.clone()) else {
+            return Ok(false);
+        };
+        self.load_file(&path)?;
+        Ok(true)
+    }
+
     pub fn reload_count(&self) -> u64 {
         self.reload_count
     }
@@ -409,6 +299,11 @@ impl MirxThemeManager {
         if let Some(mut rt) = self.runtime.take() {
             rt.teardown_module();
         }
+        self.failures = 0;
+        self.node_count = 0;
+        self.text_count = 0;
+        self.unavailable = false;
+        self.rejected = None;
         self.active = None;
         self.last_error = None;
     }
@@ -447,18 +342,32 @@ impl MirxThemeManager {
 
     /// Verifies, instantiates, and mounts a `.mirx` package with fault containment.
     pub fn load_file(&mut self, path: &Path) -> Result<&LoadedMirxTheme, String> {
-        let raw_bytes = fs::read(path).map_err(|e| {
-            let msg = format!("failed to read {}: {e}", path.display());
-            self.last_error = Some(msg.clone());
-            msg
-        })?;
+        use std::io::Read;
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        let mut raw_bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut raw_bytes))
+            .map_err(|e| {
+                let msg = format!("failed to read {}: {e}", path.display());
+                self.last_error = Some(msg.clone());
+                msg
+            })?;
 
+        if raw_bytes.len() as u64 > LIMIT {
+            self.last_error = Some("module exceeds 4 MiB".into());
+            return Err("module exceeds 4 MiB".into());
+        }
         let report = inspect_mirx(&raw_bytes).map_err(|e| {
             let msg = format!("mirvm verification rejected {}: {e}", path.display());
             self.last_error = Some(msg.clone());
             msg
         })?;
 
+        if report.blueprint_count > 512 || report.bundle_asset_count > 32 || report.model_count > 32
+        {
+            self.last_error = Some("VM package budget exceeded".into());
+            return Err("VM package budget exceeded".into());
+        }
         let meta = Module::probe_mirx(&raw_bytes).map_err(|e| {
             let msg = format!("mirvm probe failed for {}: {e}", path.display());
             self.last_error = Some(msg.clone());
@@ -471,12 +380,19 @@ impl MirxThemeManager {
             msg
         })?;
 
+        verify_callback_exits(&module).inspect_err(|e| self.last_error = Some(e.clone()))?;
         let compose_name = pick_compose_export(&meta.composes);
-        let mut rt = MirxRuntimeState::new(320, 320).map_err(|e| {
+        if compose_name.is_none() {
+            let error = "VM theme has no compose export".to_owned();
+            self.last_error = Some(error.clone());
+            return Err(error);
+        }
+        let mut rt = MirxRuntimeState::new(320, 320).inspect_err(|e| {
             self.last_error = Some(e.clone());
-            e
         })?;
 
+        // The candidate must not observe thread-local data left by another module.
+        CURRENT_TELEMETRY.with(|cell| cell.borrow_mut().2 = 0);
         let module_id = rt
             .app
             .load_module(&module)
@@ -488,6 +404,8 @@ impl MirxThemeManager {
             .id();
         rt.module_id = Some(module_id);
         rt.bind_telemetry_model(module_id);
+        rt.push_telemetry(&TelemetrySnapshot::default(), TempUnit::Celsius)
+            .inspect_err(|e| self.last_error = Some(e.clone()))?;
 
         if let Some(ref entry) = compose_name {
             match VmRuntime::mount(&mut rt.app.world, rt.root, module_id, entry, &[]) {
@@ -509,10 +427,54 @@ impl MirxThemeManager {
             return Err(trap_msg);
         }
 
+        let mut entities = 0;
+        rt.app.world.for_each_stable::<Parent>(|_, _| entities += 1);
+        if entities > 1024 {
+            rt.teardown_module();
+            self.last_error = Some("too many UI nodes".into());
+            return Err("too many UI nodes".into());
+        }
+        let mut count = 0;
+        let mut oversized = false;
+        rt.app.world.for_each_stable::<Text>(|world, entity| {
+            count += 1;
+            oversized |= world
+                .get::<Text>(entity)
+                .is_some_and(|t| t.resolve(None).len() > 4096);
+        });
+        if count > 256 || oversized {
+            rt.teardown_module();
+            let error = if oversized {
+                "VM text size exceeded"
+            } else {
+                "too many text widgets"
+            };
+            self.last_error = Some(error.into());
+            return Err(error.into());
+        }
+        // Mounting only exercises frame_tick=0. Preflight the first model
+        // update, layout and TrueType overlay before touching the working VM.
+        let mut candidate = Self {
+            runtime: Some(rt),
+            ..Self::default()
+        };
+        if let Err(error) = candidate.render_once(
+            (320, 320),
+            &TelemetrySnapshot::default(),
+            TempUnit::Celsius,
+            None,
+            Vec::new(),
+        ) {
+            candidate.unload();
+            self.last_error = Some(error.clone());
+            return Err(error);
+        }
+        self.node_count = candidate.node_count;
+        self.text_count = candidate.text_count;
         if let Some(mut old) = self.runtime.take() {
             old.teardown_module();
         }
-        self.runtime = Some(rt);
+        self.runtime = candidate.runtime.take();
 
         let modified = fs::metadata(path).ok().and_then(|m| m.modified().ok());
         self.active = Some(LoadedMirxTheme {
@@ -523,6 +485,9 @@ impl MirxThemeManager {
             raw_bytes,
         });
         self.last_error = None;
+        self.failures = 0;
+        self.unavailable = false;
+        self.rejected = None;
         self.reload_count += 1;
         Ok(self.active.as_ref().expect("active just set"))
     }
@@ -534,57 +499,35 @@ impl MirxThemeManager {
             Some(ref a) => (a.path.clone(), a.modified),
             None => return Ok(false),
         };
-        let curr_mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-        if curr_mtime.is_none() || curr_mtime == prev_mtime {
+        let (meta, time) = match fs::metadata(&path).and_then(|m| m.modified().map(|t| (m, t))) {
+            Ok(pair) => pair,
+            Err(_) if self.unavailable => return Ok(false),
+            Err(_) => {
+                self.unavailable = true;
+                self.rejected = None;
+                let message = "Module unavailable. Keeping the last working version.".to_owned();
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        // Editors may restore the original timestamp when replacing a deleted file.
+        let restored = std::mem::take(&mut self.unavailable);
+        if (!restored
+            && Some(time) == prev_mtime
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.raw_bytes.len() as u64 == meta.len()))
+            || self.rejected == Some((time, meta.len()))
+        {
             return Ok(false);
         }
-
-        let raw_bytes = fs::read(&path).map_err(|e| {
-            let msg = format!("hot-reload read failed {}: {e}", path.display());
-            self.last_error = Some(msg.clone());
-            msg
-        })?;
-        let report = inspect_mirx(&raw_bytes).map_err(|e| {
-            let msg = format!("hot-reload rejected {}: {e}", path.display());
-            self.last_error = Some(msg.clone());
-            msg
-        })?;
-        let meta = Module::probe_mirx(&raw_bytes).map_err(|e| {
-            let msg = format!("hot-reload probe failed {}: {e}", path.display());
-            self.last_error = Some(msg.clone());
-            msg
-        })?;
-        let new_module = Module::from_mirx(raw_bytes.clone()).map_err(|e| {
-            let msg = format!("hot-reload load failed {}: {e}", path.display());
-            self.last_error = Some(msg.clone());
-            msg
-        })?;
-
-        if let Some(ref mut rt) = self.runtime {
-            if let Some(module_id) = rt.module_id {
-                rt.app.reload_module(module_id, &new_module).map_err(|e| {
-                    let msg = format!("hot-reload swap failed {}: {e}", path.display());
-                    self.last_error = Some(msg.clone());
-                    msg
-                })?;
-                rt.bind_telemetry_model(module_id);
-                rt.app.world.mark_subtree_dirty(rt.root);
-                let _ = rt.app.tick();
-                if let Some(trap_msg) = rt.take_trap_error() {
-                    self.last_error = Some(trap_msg.clone());
-                    return Err(trap_msg);
-                }
-            }
+        // Mount into a separate runtime. A trap on the first tick must leave the old VM alive.
+        if let Err(e) = self.load_file(&path) {
+            self.last_error = Some(e.clone());
+            self.rejected = Some((time, meta.len()));
+            return Err(e);
         }
-
-        if let Some(ref mut active) = self.active {
-            active.modified = curr_mtime;
-            active.report = report;
-            active.compose_name = pick_compose_export(&meta.composes);
-            active.raw_bytes = raw_bytes;
-        }
-        self.last_error = None;
-        self.reload_count += 1;
         Ok(true)
     }
 
@@ -598,6 +541,37 @@ impl MirxThemeManager {
         snap: &TelemetrySnapshot,
         unit: TempUnit,
         background_rgb: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        self.render_reusing((width, height), snap, unit, background_rgb, Vec::new())
+    }
+
+    pub(crate) fn render_reusing(
+        &mut self,
+        size: (u16, u16),
+        snap: &TelemetrySnapshot,
+        unit: TempUnit,
+        background_rgb: Option<&[u8]>,
+        buffer: Vec<u8>,
+    ) -> Result<Vec<u8>, String> {
+        if self.paused() {
+            return Err("VM paused after three failures".into());
+        }
+        let result = self.render_once(size, snap, unit, background_rgb, buffer);
+        if let Err(ref e) = result {
+            self.failures = self.failures.saturating_add(1);
+            self.last_error = Some(e.clone());
+        } else {
+            self.failures = 0;
+        }
+        result
+    }
+    fn render_once(
+        &mut self,
+        (width, height): (u16, u16),
+        snap: &TelemetrySnapshot,
+        unit: TempUnit,
+        background_rgb: Option<&[u8]>,
+        mut out_rgb: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
         let Some(ref mut rt) = self.runtime else {
             return Err("no active .mirx runtime".to_string());
@@ -617,13 +591,30 @@ impl MirxThemeManager {
 
         // Suppress mirui's embedded bitmap font via NodeOpacity(0) while preserving flex layout
         // and original Style::text_color so smooth anti-aliased TrueType renders with zero ghosting.
+        let mut nodes = 0;
+        rt.app.world.for_each_stable::<Parent>(|_, _| nodes += 1);
+        if nodes > 1024 {
+            return Err("VM node budget exceeded".into());
+        }
+        self.node_count = nodes;
         let mut newly_suppressed = false;
         let mut text_entities = Vec::new();
         rt.app.world.for_each_stable::<Text>(|_world, entity| {
-            text_entities.push(entity);
+            if text_entities.len() <= 256 {
+                text_entities.push(entity);
+            }
         });
+        if text_entities.len() > 256 {
+            return Err("VM text count exceeded".into());
+        }
+        self.text_count = text_entities.len();
         for &entity in &text_entities {
-            if rt.app.world.get::<NodeOpacity>(entity).is_none_or(|o| o.0 != 0) {
+            if rt
+                .app
+                .world
+                .get::<NodeOpacity>(entity)
+                .is_none_or(|o| o.0 != 0)
+            {
                 rt.app.world.insert(entity, NodeOpacity(0));
                 rt.app.world.invalidate_visual(entity);
                 newly_suppressed = true;
@@ -631,10 +622,14 @@ impl MirxThemeManager {
         }
         if newly_suppressed {
             let _ = rt.app.tick();
+            if let Some(error) = rt.take_trap_error() {
+                return Err(error);
+            }
         }
 
         // Collect all Text widget overlays using computed layout bounds & reactive content.
-        let mut text_overlays: Vec<(i32, i32, u32, u32, String, f32, [u8; 3])> = Vec::new();
+        type TextOverlay = (i32, i32, u32, u32, String, f32, [u8; 3]);
+        let mut text_overlays: Vec<TextOverlay> = Vec::new();
         let default_theme = Theme::default();
         for entity in text_entities {
             let (rect_opt, text_str, style_opt, parent_rect_opt) = {
@@ -643,7 +638,14 @@ impl MirxThemeManager {
                     .app
                     .world
                     .get::<Text>(entity)
-                    .map(|t| t.resolve(None).into_owned());
+                    .map(|t| {
+                        let value = t.resolve(None);
+                        if value.len() > 4096 {
+                            return Err("VM text size exceeded".to_string());
+                        }
+                        Ok(value.into_owned())
+                    })
+                    .transpose()?;
                 let style = rt.app.world.get::<Style>(entity).cloned();
                 let prect = rt
                     .app
@@ -702,31 +704,14 @@ impl MirxThemeManager {
 
         let w = width as usize;
         let h = height as usize;
-        let mut out_rgb = if let Some(bg) = background_rgb {
-            if bg.len() == w * h * 3 {
-                bg.to_vec()
-            } else {
-                default_obsidian_bg(w, h)
-            }
+        if let Some(bg) = background_rgb.filter(|bg| bg.len() == w * h * 3) {
+            out_rgb.clear();
+            out_rgb.extend_from_slice(bg);
         } else {
-            default_obsidian_bg(w, h)
-        };
-
-        let rgba = rt.app.backend.pixels();
-        let px_count = (w * h).min(rgba.len() / 4);
-        for i in 0..px_count {
-            let a = rgba[i * 4 + 3] as u32;
-            if a == 0 {
-                continue;
-            }
-            let inv = 255 - a;
-            let dst = i * 3;
-            out_rgb[dst] = ((rgba[i * 4] as u32 * a + out_rgb[dst] as u32 * inv) / 255) as u8;
-            out_rgb[dst + 1] =
-                ((rgba[i * 4 + 1] as u32 * a + out_rgb[dst + 1] as u32 * inv) / 255) as u8;
-            out_rgb[dst + 2] =
-                ((rgba[i * 4 + 2] as u32 * a + out_rgb[dst + 2] as u32 * inv) / 255) as u8;
+            out_rgb.resize(w * h * 3, 0);
+            default_obsidian_bg(w, h, &mut out_rgb);
         }
+        crate::mirui_headless::composite(&mut out_rgb, rt.app.backend.pixels());
 
         for (tx, ty, tw, th, msg, px, col) in text_overlays {
             crate::text_render::draw_text_aa_styled(
@@ -779,8 +764,70 @@ fn pick_compose_export(composes: &[String]) -> Option<String> {
     composes.first().cloned()
 }
 
-fn default_obsidian_bg(w: usize, h: usize) -> Vec<u8> {
-    let mut out = vec![0u8; w * h * 3];
+// mirvm 0.65 stops exhausted callbacks, but OutOfFuel is not a TrapCode.
+// Reject bytecode with no reachable exit before replacing the working module.
+// Data-dependent loops still rely on the runtime instruction budget.
+fn verify_callback_exits(module: &Module) -> Result<(), String> {
+    let view = module.view().ok_or("missing verified module")?;
+    let mut seen = Vec::new();
+    let mut pending = Vec::new();
+    for index in 0..view.function_count() {
+        let code = view
+            .get_function(index)
+            .and_then(|header| view.function_code(header))
+            .ok_or("invalid function")?;
+        let (words, tail) = code.as_chunks::<4>();
+        if !tail.is_empty() {
+            return Err("unaligned function".into());
+        }
+        if words.is_empty() {
+            continue;
+        }
+        seen.clear();
+        seen.resize(words.len(), false);
+        pending.clear();
+        pending.push(0usize);
+        let mut exit = false;
+        while let Some(pc) = pending.pop() {
+            if pc >= words.len() || seen[pc] {
+                continue;
+            }
+            seen[pc] = true;
+            let inst = Inst::from_bytes(words[pc]).ok_or("invalid instruction")?;
+            match inst.op {
+                Op::Return | Op::ReturnVal | Op::Ret | Op::Trap => {
+                    exit = true;
+                    break;
+                }
+                Op::Switch => {
+                    let table = words
+                        .get(pc + 1..=pc + 1 + usize::from(inst.imm))
+                        .ok_or("invalid switch table")?;
+                    for entry in table {
+                        let target = Inst::from_bytes(*entry)
+                            .filter(|i| i.op == Op::CaseTarget)
+                            .ok_or("invalid switch target")?;
+                        pending.push(usize::from(target.imm));
+                    }
+                }
+                Op::Jump => pending.push(usize::from(inst.imm)),
+                Op::JumpIfFalse | Op::JumpIfTrue => {
+                    pending.push(usize::from(inst.imm));
+                    pending.push(pc + 1);
+                }
+                _ => pending.push(pc + 1),
+            }
+        }
+        if !exit {
+            return Err(format!(
+                "VM function {index} has no reachable exit before fuel exhaustion"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn default_obsidian_bg(w: usize, h: usize, out: &mut [u8]) {
     for y in 0..h {
         let t = y as f32 / (h.max(1) as f32);
         let r = (10.0 - 5.0 * t).round() as u8;
@@ -793,382 +840,137 @@ fn default_obsidian_bg(w: usize, h: usize) -> Vec<u8> {
             out[i + 2] = b;
         }
     }
-    out
 }
 
-/// Builds a real, executable, reactive `320×320` `.mirx` telemetry theme package
-/// demonstrating `mirvm 0.64` models, live formatting, and `mirui 0.64` layout widgets.
-pub fn build_demo_telemetry_mirx(title: &str) -> Result<Vec<u8>, String> {
-    let mut b = ModuleBuilder::new().with_capabilities(
-        CapabilityMask::UI_TREE
-            .union(CapabilityMask::MODELS)
-            .union(CapabilityMask::HOST_WRITE),
-    );
-    b.set_module_name("aigo_vm_telemetry");
+mod demo;
+pub use demo::build_demo_telemetry_mirx;
 
-    // Observed Telemetry model synced automatically each frame by MirxThemeManager.
-    b.add_model(
-        "Telemetry",
-        false,
-        &[
-            ("cpu_usage", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),  // 0
-            ("gpu_temp", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),   // 1
-            ("gpu_usage", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),  // 2
-            ("gpu_power", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),  // 3
-            ("mem_usage", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),  // 4
-            ("clock_hour", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)), // 5
-            ("clock_min", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),  // 6
-            ("clock_sec", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)),  // 7
-            ("frame_tick", ModelFieldSchema::FLAG_OBSERVED, Val::i32(0)), // 8
-        ],
-    );
-
-    let mirui_desc = mirui::api::Mirui::description();
-    let m_dep = b.add_native_dependency(
-        mirui_desc.namespace,
-        mirui_desc.version,
-        mirui_desc.fingerprint,
-    );
-    let lang_dep = b.add_native_dependency(mirvm::lang::NAMESPACE, 0, 0);
-    let fmt_i32 = b.add_native_import(
-        lang_dep,
-        mirvm::lang::intrinsic_id("fmt::i32").ok_or("missing fmt::i32")?,
-        6,
-        0,
-    );
-    let apply_text_id = mirui_desc
-        .callables()
-        .find_map(|(id, c)| match c {
-            CallableRef::Fn { item, .. } if item.name == "apply_text_str" => Some(id),
-            _ => None,
-        })
-        .ok_or("missing mirui::apply_text_str")?;
-    let apply_text = b.add_native_import(m_dep, apply_text_id, 2, 1);
-
-    let spawn_col = spawn_widget_fn(&mut b, m_dep, "Column")?;
-    let spawn_text = spawn_widget_fn(&mut b, m_dep, "Text")?;
-
-    // Formatting constants for mirvm::lang::fmt::i32
-    let c_fill_space = b.add_const(Val::u32(' ' as u32));
-    let c_flags_plain = b.add_const(Val::u32(0));
-    let c_flags_zero = b.add_const(Val::u32(1 << 4));
-    let c_w0 = b.add_const(Val::u32(0));
-    let c_w2 = b.add_const(Val::u32(2));
-    let c_no_prec = b.add_const(Val::u32(u32::MAX));
-
-    // String constants
-    let s_title = b.add_str(title);
-    let c_title = b.add_const(Val::const_str(s_title));
-    let s_sub = b.add_str("mirvm 0.64 Live Sandbox");
-    let c_sub = b.add_const(Val::const_str(s_sub));
-    let add_sc = |b: &mut ModuleBuilder, s: &str| {
-        let si = b.add_str(s);
-        b.add_const(Val::const_str(si))
+#[test]
+fn undeclared_native_fields_are_unavailable_even_with_live_data() {
+    let snap = TelemetrySnapshot {
+        gpu_usage_pct: Some(82.),
+        cpu_usage_pct: 12.,
+        ..Default::default()
     };
-    let c_empty = add_sc(&mut b, "");
-    let c_colon = add_sc(&mut b, ":");
-    let c_cpu_pre = add_sc(&mut b, "CPU LOAD   ");
-    let c_pct = add_sc(&mut b, "%");
-    let c_gpu_pre = add_sc(&mut b, "GPU   ");
-    let c_deg_sep = add_sc(&mut b, "°C  ·  ");
-    let c_watt = add_sc(&mut b, "W");
-    let c_mem_pre = add_sc(&mut b, "MEMORY     ");
-    let c_load_pre = add_sc(&mut b, "GPU LOAD   ");
+    CURRENT_TELEMETRY.with(|cell| {
+        *cell.borrow_mut() = (
+            snap,
+            TempUnit::Celsius,
+            1 << TelemetryFieldKind::CpuUsage as u32,
+        )
+    });
+    assert_eq!(aigo_api::gpu_usage(), -1);
+    assert_eq!(aigo_api::cpu_usage(), 12);
+}
 
-    let eff_flags = FunctionFlags(FunctionFlags::EFFECT.0 | FunctionFlags::SCOPED_STRINGS.0);
-    let eff_slots = FunctionSlots {
-        param_slots: 2,
-        ret_slots: 0,
-        local_slots: 2,
-        max_stack: 12,
-    };
-
-    // Reactive Clock: "HH:MM:SS"
-    let fn_clock = b.add_function_slots(
-        "render_clock",
-        eff_flags,
-        eff_slots,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::PushConst, 0, c_empty),
-            Inst::op(Op::StrNew),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 5),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_zero),
-            Inst::new(Op::PushConst, 0, c_w2),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_colon),
-            Inst::op(Op::StrPush),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 6),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_zero),
-            Inst::new(Op::PushConst, 0, c_w2),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_colon),
-            Inst::op(Op::StrPush),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 7),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_zero),
-            Inst::new(Op::PushConst, 0, c_w2),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::new(Op::NativeCall, 0, apply_text),
-            Inst::op(Op::Pop),
-            Inst::op(Op::Ret),
-        ],
-    );
-
-    // Reactive CPU: "CPU LOAD   XX%"
-    let fn_cpu = b.add_function_slots(
-        "render_cpu",
-        eff_flags,
-        eff_slots,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::PushConst, 0, c_cpu_pre),
-            Inst::op(Op::StrNew),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 0),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_plain),
-            Inst::new(Op::PushConst, 0, c_w0),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_pct),
-            Inst::op(Op::StrPush),
-            Inst::new(Op::NativeCall, 0, apply_text),
-            Inst::op(Op::Pop),
-            Inst::op(Op::Ret),
-        ],
-    );
-
-    // Reactive GPU Temp & Power: "GPU TEMP   XXC  /  XXW"
-    let fn_gpu = b.add_function_slots(
-        "render_gpu",
-        eff_flags,
-        eff_slots,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::PushConst, 0, c_gpu_pre),
-            Inst::op(Op::StrNew),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 1),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_plain),
-            Inst::new(Op::PushConst, 0, c_w0),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_deg_sep),
-            Inst::op(Op::StrPush),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 3),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_plain),
-            Inst::new(Op::PushConst, 0, c_w0),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_watt),
-            Inst::op(Op::StrPush),
-            Inst::new(Op::NativeCall, 0, apply_text),
-            Inst::op(Op::Pop),
-            Inst::op(Op::Ret),
-        ],
-    );
-
-    // Reactive GPU Load: "GPU LOAD   XX%"
-    let fn_gpu_load = b.add_function_slots(
-        "render_gpu_load",
-        eff_flags,
-        eff_slots,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::PushConst, 0, c_load_pre),
-            Inst::op(Op::StrNew),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 2),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_plain),
-            Inst::new(Op::PushConst, 0, c_w0),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_pct),
-            Inst::op(Op::StrPush),
-            Inst::new(Op::NativeCall, 0, apply_text),
-            Inst::op(Op::Pop),
-            Inst::op(Op::Ret),
-        ],
-    );
-
-    // Reactive RAM: "MEMORY     XX%"
-    let fn_mem = b.add_function_slots(
-        "render_mem",
-        eff_flags,
-        eff_slots,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::PushConst, 0, c_mem_pre),
-            Inst::op(Op::StrNew),
-            Inst::op(Op::Dup),
-            Inst::new(Op::ModelLoadField, 0xff, 4),
-            Inst::new(Op::PushConst, 0, c_fill_space),
-            Inst::new(Op::PushConst, 0, c_flags_plain),
-            Inst::new(Op::PushConst, 0, c_w0),
-            Inst::new(Op::PushConst, 0, c_no_prec),
-            Inst::new(Op::NativeCall, 0, fmt_i32),
-            Inst::op(Op::Dup),
-            Inst::new(Op::PushConst, 0, c_pct),
-            Inst::op(Op::StrPush),
-            Inst::new(Op::NativeCall, 0, apply_text),
-            Inst::op(Op::Pop),
-            Inst::op(Op::Ret),
-        ],
-    );
-
-    // Styling constants
-    let c_320 = b.add_const(Val::dimension_px(320));
-    let c_296 = b.add_const(Val::dimension_px(296));
-    let c_276 = b.add_const(Val::dimension_px(276));
-    let c_12 = b.add_const(Val::dimension_px(12));
-    let c_8 = b.add_const(Val::dimension_px(8));
-    let c_h_card = b.add_const(Val::dimension_px(40));
-    let c_bg_root = b.add_const(Val::color(Color::rgba(10, 14, 22, 255)));
-    let c_bg_card = b.add_const(Val::color(Color::rgba(18, 26, 40, 255)));
-    let c_border = b.add_const(Val::color(Color::rgba(0, 210, 255, 255)));
-    let c_border_dim = b.add_const(Val::color(Color::rgba(42, 62, 92, 255)));
-    let c_bw2 = b.add_const(Val::fixed(Fixed::from_int(2)));
-    let c_bw1 = b.add_const(Val::fixed(Fixed::from_int(1)));
-    let c_rad16 = b.add_const(Val::fixed(Fixed::from_int(16)));
-    let c_rad10 = b.add_const(Val::fixed(Fixed::from_int(10)));
-    let c_cyan = b.add_const(Val::color(Color::rgba(0, 220, 255, 255)));
-    let c_green = b.add_const(Val::color(Color::rgba(46, 232, 138, 255)));
-    let c_amber = b.add_const(Val::color(Color::rgba(255, 198, 72, 255)));
-    let c_violet = b.add_const(Val::color(Color::rgba(168, 136, 255, 255)));
-    let c_white = b.add_const(Val::color(Color::rgba(240, 246, 255, 255)));
-    let c_muted = b.add_const(Val::color(Color::rgba(130, 152, 184, 255)));
-    let c_fs24 = b.add_const(Val::u32(24));
-    let c_fs18 = b.add_const(Val::u32(18));
-    let c_fs16 = b.add_const(Val::u32(16));
-    let c_fs12 = b.add_const(Val::u32(12));
-    let c_center = b.add_const(Val::u32(2)); // AlignItems::Center / JustifyContent::Center (0=Start, 1=End, 2=Center, 3=Stretch)
-
-    let mut ops = vec![
-        // Outer 320x320 dark obsidian frame
-        BlueprintOp::SpawnNative { fn_idx: spawn_col },
-        BlueprintOp::SetConstProp { prop_id: PropId::Width as u16, const_idx: c_320 },
-        BlueprintOp::SetConstProp { prop_id: PropId::Height as u16, const_idx: c_320 },
-        BlueprintOp::SetConstProp { prop_id: PropId::BackgroundColor as u16, const_idx: c_bg_root },
-        BlueprintOp::SetConstProp { prop_id: PropId::BorderColor as u16, const_idx: c_border },
-        BlueprintOp::SetConstProp { prop_id: PropId::BorderWidth as u16, const_idx: c_bw2 },
-        BlueprintOp::SetConstProp { prop_id: PropId::BorderRadius as u16, const_idx: c_rad16 },
-        BlueprintOp::SetConstProp { prop_id: PropId::AlignItems as u16, const_idx: c_center },
-        BlueprintOp::SetConstProp { prop_id: PropId::JustifyContent as u16, const_idx: c_center },
-        BlueprintOp::SetConstProp { prop_id: PropId::RowGap as u16, const_idx: c_8 },
-        // Inner column container
-        BlueprintOp::SpawnNative { fn_idx: spawn_col },
-        BlueprintOp::SetConstProp { prop_id: PropId::Width as u16, const_idx: c_296 },
-        BlueprintOp::SetConstProp { prop_id: PropId::AlignItems as u16, const_idx: c_center },
-        BlueprintOp::SetConstProp { prop_id: PropId::RowGap as u16, const_idx: c_8 },
-        // Title
-        BlueprintOp::SpawnNative { fn_idx: spawn_text },
-        BlueprintOp::SetConstProp { prop_id: PropId::TextContent as u16, const_idx: c_title },
-        BlueprintOp::SetConstProp { prop_id: PropId::FontSize as u16, const_idx: c_fs18 },
-        BlueprintOp::SetConstProp { prop_id: PropId::TextColor as u16, const_idx: c_cyan },
-        BlueprintOp::PopWidget,
-        // Live Clock
-        BlueprintOp::SpawnNative { fn_idx: spawn_text },
-        BlueprintOp::SetConstProp { prop_id: PropId::FontSize as u16, const_idx: c_fs24 },
-        BlueprintOp::SetConstProp { prop_id: PropId::TextColor as u16, const_idx: c_white },
-        BlueprintOp::BindNativeProp { fn_idx: fn_clock, role: PropertyEffectRole::Display },
-        BlueprintOp::PopWidget,
-    ];
-
-    for (render_fn, text_col) in [
-        (fn_cpu, c_cyan),
-        (fn_gpu, c_green),
-        (fn_gpu_load, c_amber),
-        (fn_mem, c_violet),
-    ] {
-        ops.extend([
-            BlueprintOp::SpawnNative { fn_idx: spawn_col },
-            BlueprintOp::SetConstProp { prop_id: PropId::Width as u16, const_idx: c_276 },
-            BlueprintOp::SetConstProp { prop_id: PropId::Height as u16, const_idx: c_h_card },
-            BlueprintOp::SetConstProp { prop_id: PropId::BackgroundColor as u16, const_idx: c_bg_card },
-            BlueprintOp::SetConstProp { prop_id: PropId::BorderColor as u16, const_idx: c_border_dim },
-            BlueprintOp::SetConstProp { prop_id: PropId::BorderWidth as u16, const_idx: c_bw1 },
-            BlueprintOp::SetConstProp { prop_id: PropId::BorderRadius as u16, const_idx: c_rad10 },
-            BlueprintOp::SetConstProp { prop_id: PropId::AlignItems as u16, const_idx: c_center },
-            BlueprintOp::SetConstProp { prop_id: PropId::JustifyContent as u16, const_idx: c_center },
-            BlueprintOp::SpawnNative { fn_idx: spawn_text },
-            BlueprintOp::SetConstProp { prop_id: PropId::FontSize as u16, const_idx: c_fs16 },
-            BlueprintOp::SetConstProp { prop_id: PropId::TextColor as u16, const_idx: text_col },
-            BlueprintOp::BindNativeProp { fn_idx: render_fn, role: PropertyEffectRole::Display },
-            BlueprintOp::PopWidget,
-            BlueprintOp::PopWidget,
-        ]);
+#[test]
+fn missing_module_restored_with_original_timestamp_reloads_once() {
+    let root = std::env::temp_dir().join(format!("aigo-module-restore-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("panel.mirx");
+    let parked = root.join("parked");
+    fs::write(&path, build_demo_telemetry_mirx("test").unwrap()).unwrap();
+    let mut vm = MirxThemeManager::default();
+    vm.load_file(&path).unwrap();
+    assert!(vm.node_count() > 0);
+    for lap in 1..=5 {
+        fs::rename(&path, &parked).unwrap();
+        assert!(vm.poll_hot_reload().is_err());
+        assert!(!vm.poll_hot_reload().unwrap());
+        vm.render_frame(320, 320, &Default::default(), TempUnit::Celsius, None)
+            .unwrap();
+        assert!(vm.last_error().is_some());
+        fs::rename(&parked, &path).unwrap();
+        assert!(vm.poll_hot_reload().unwrap());
+        assert!(!vm.poll_hot_reload().unwrap());
+        assert!(vm.last_error().is_none());
+        assert_eq!(vm.reload_count(), lap + 1);
     }
-
-    ops.extend([
-        BlueprintOp::SpawnNative { fn_idx: spawn_text },
-        BlueprintOp::SetConstProp { prop_id: PropId::TextContent as u16, const_idx: c_sub },
-        BlueprintOp::SetConstProp { prop_id: PropId::FontSize as u16, const_idx: c_fs12 },
-        BlueprintOp::SetConstProp { prop_id: PropId::TextColor as u16, const_idx: c_muted },
-        BlueprintOp::PopWidget,
-        BlueprintOp::PopWidget, // inner column
-        BlueprintOp::PopWidget, // outer frame
-        BlueprintOp::End,
-    ]);
-    let _ = c_12;
-
-    let bp_idx = b.add_blueprint(ops);
-    let compose_fn = b.add_function(
-        "main",
-        FunctionFlags::COMPOSE,
-        1,
-        1,
-        4,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::MountBlueprint, 0, bp_idx),
-            Inst::op(Op::ReturnVal),
-        ],
-    );
-    b.add_export(ExportKind::Compose, "main", compose_fn, 0);
-
-    b.encode_mirx()
-        .map_err(|e| format!("failed to encode demo .mirx package: {e}"))
+    fs::remove_dir_all(root).unwrap();
 }
 
-fn spawn_widget_fn(b: &mut ModuleBuilder, m_dep: u16, widget_name: &str) -> Result<u16, String> {
-    let desc = mirui::api::Mirui::description();
-    let callable_id = desc
-        .callables()
-        .find_map(|(id, c)| match c {
-            CallableRef::WidgetSpawn(w) if w.name == widget_name => Some(id),
-            _ => None,
-        })
-        .ok_or_else(|| format!("missing WidgetSpawn for {widget_name}"))?;
-    let imp = b.add_native_import(m_dep, callable_id, 1, 1);
-    Ok(b.add_function(
-        widget_name,
-        FunctionFlags::NONE,
-        1,
-        1,
-        2,
-        vec![
-            Inst::new(Op::LoadLocal, 0, 0),
-            Inst::new(Op::NativeCall, 0, imp),
-            Inst::op(Op::ReturnVal),
-        ],
-    ))
+#[test]
+fn oversized_module_does_not_replace_runtime() {
+    let path = std::env::temp_dir().join(format!("aigo-big-{}.mirx", std::process::id()));
+    fs::write(&path, build_demo_telemetry_mirx("safe").unwrap()).unwrap();
+    let mut vm = MirxThemeManager::default();
+    vm.load_file(&path).unwrap();
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(vm.poll_hot_reload().unwrap_err().contains("4 MiB"));
+    assert!(!vm.poll_hot_reload().unwrap());
+    assert_eq!(vm.reload_count(), 1);
+    assert!(vm
+        .render_frame(320, 320, &Default::default(), TempUnit::Celsius, None)
+        .is_ok());
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn candidate_asset_and_text_budgets_keep_working_vm_and_allow_repair() {
+    use mirvm::ModulePackage;
+    let path = std::env::temp_dir().join(format!("aigo-assets-{}.mirx", std::process::id()));
+    let demo = Module::from_mirx(build_demo_telemetry_mirx("ok").unwrap()).unwrap();
+    let pack = |n: u32| {
+        let mut pkg = ModulePackage::new(demo.mrvm_slice());
+        for i in 0..n {
+            let side = if i < 8 { 128u32 } else { 1 };
+            pkg = pkg.with_image_rgba(
+                format!("panel_{i}"),
+                side,
+                side,
+                vec![40; (side * side * 4) as usize],
+            );
+        }
+        pkg.encode_mirx().unwrap()
+    };
+    assert_eq!(
+        mirvm::runtime::MAX_BUNDLED_TOTAL_IMAGE_DECODED_BYTES,
+        512 * 1024
+    );
+    assert_eq!(mirvm::runtime::MAX_BUNDLED_IMAGE_DECODED_BYTES, 128 * 1024);
+    let single = |width: u32| {
+        ModulePackage::new(demo.mrvm_slice())
+            .with_image_rgba("panel", width, 128, vec![40; (width * 128 * 4) as usize])
+            .encode_mirx()
+            .unwrap()
+    };
+    let valid = pack(8);
+    let over = pack(9);
+    assert!(over.len() < 4 * 1024 * 1024);
+    let mut vm = MirxThemeManager::default();
+    fs::write(&path, single(256)).unwrap();
+    vm.load_file(&path).unwrap();
+    fs::write(&path, &valid).unwrap();
+    vm.load_file(&path).unwrap();
+    for (bad, reason) in [
+        (ModuleBuilder::new().encode_mirx().unwrap(), "no compose"),
+        (single(257), "bundled module asset"),
+        (over, "bundled module asset"),
+        (
+            build_demo_telemetry_mirx(&"A".repeat(4097)).unwrap(),
+            "text size",
+        ),
+    ] {
+        fs::write(&path, bad).unwrap();
+        let error = vm
+            .poll_hot_reload()
+            .expect_err("over-budget candidate was accepted");
+        assert!(error.contains(reason), "{error}");
+        assert!(!vm.poll_hot_reload().unwrap());
+        assert_eq!(vm.reload_count(), 2);
+        assert!(vm.active().unwrap().raw_bytes == valid);
+        assert_eq!(
+            vm.render_frame(320, 320, &Default::default(), TempUnit::Celsius, None)
+                .unwrap()
+                .len(),
+            320 * 320 * 3
+        );
+    }
+    fs::write(&path, build_demo_telemetry_mirx("repaired").unwrap()).unwrap();
+    assert!(vm.poll_hot_reload().unwrap());
+    assert!(vm.last_error().is_none());
+    fs::remove_file(path).unwrap();
 }

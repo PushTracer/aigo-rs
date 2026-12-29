@@ -1,5 +1,9 @@
 # AIGO-RS：基于 Rust + `mirui` 的爱国者冰魄 R360 / Byyeetek 水冷屏原生替代方案开发文档
 
+> **后续开发入口**　[全量任务与验收计划](docs/ROADMAP.md) · [Antigravity CLI 接力](docs/ANTIGRAVITY.md) · [自动检查更新设计](docs/UPDATE_CHECK.md)
+>
+> 下文保留 v1.0 历史设计与原版功能对照。后续任务以新计划和 [AGENTS.md](AGENTS.md) 的安全约束为准，历史对照中的危险设备操作不纳入实现。
+
 > 版本：v1.0.0（2026-12-25）  
 > 目标：以 **100% 功能对齐** AIGO v1.5.6 为前提，用 **Rust + [`W-Mai/mirui`](https://github.com/W-Mai/mirui)** 构建轻量、低延迟、可扩展的原生桌面控制软件。  
 > 首选硬件验证目标：**爱国者冰魄 R360**（`VID 0x1D6B / PID 0x011D`，320×320，内置嵌入式 Linux `V1.2.7`）。  
@@ -11,7 +15,7 @@
 
 ### 1.1 原版 AIGO v1.5.6 现状剖析
 
-通过对本机 `D:\program\aigo` 的静态与日志分析，原版软件存在以下典型工程问题：
+通过对原版程序的静态与日志分析，原版软件存在以下典型工程问题：
 
 | 维度 | 原版 AIGO v1.5.6 | 痛点 |
 | --- | --- | --- |
@@ -153,7 +157,7 @@ flowchart TB
 
 ## 4. Cargo Workspace 目录与 Crate 划分
 
-项目根目录建议：`d:\workspace\anti_skin\aigo-mirui\`
+项目根目录建议：`aigo-rs/`
 
 ```text
 aigo-mirui/
@@ -331,7 +335,7 @@ panic = "abort"
 
 ## 9. 附录：实测协议参考资源
 
-- 开源协议仓库：`d:\workspace\anti_skin\byyeetek-aigo-protocol\`
+- 开源协议仓库：`https://github.com/PushTracer/byyeetek-aigo-protocol`
 - 参考编解码校验工具：`byyeetek-aigo-protocol/tools/verify_frame.py`
 - USBPcap 解析工具：`byyeetek-aigo-protocol/tools/parse_usbpcap.py`
 - 交互式双语协议查询网站：`byyeetek-aigo-protocol/docs/index.html`（上线后为 `https://pushtracer.github.io/byyeetek-aigo-protocol/`）

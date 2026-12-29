@@ -35,6 +35,24 @@ mod tests {
     }
 
     #[test]
+    fn completed_frame_storage_returns_empty_after_last_packet() {
+        let mock = MockBackend::new();
+        let client = DeviceClient::spawn_with_backend(mock, test_config()).unwrap();
+        client.wait_ready(Duration::from_secs(2)).unwrap();
+        let frame = vec![0x42; 31_234];
+        let ptr = frame.as_ptr();
+        assert_eq!(client.push_jpeg_recycling(frame, 1).capacity(), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.status().frames_sent == 0 {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        let spare = client.push_jpeg_recycling(vec![1; 1800], 2);
+        assert!(spare.is_empty());
+        assert_eq!(ptr, spare.as_ptr());
+    }
+
+    #[test]
     fn test_handshake_and_conn_info() {
         let mock = MockBackend::new();
         let client = DeviceClient::spawn_with_backend(mock.clone(), test_config()).unwrap();
@@ -205,7 +223,10 @@ mod tests {
         assert!(cmds.iter().any(|c| c == "realtimeDisplay"));
         assert!(cmds.iter().any(|c| c == "displayInSleep"));
         assert!(cmds.iter().any(|c| c == "power"));
-        assert_eq!(frames_after, frames_before, "late frames must be dropped while paused");
+        assert_eq!(
+            frames_after, frames_before,
+            "late frames must be dropped while paused"
+        );
 
         // Resume restores streaming cleanly
         assert_eq!(client.set_power(true).unwrap().status_code, 200);

@@ -1,5 +1,11 @@
 //! 4-thread application coordinator decoupling UI, Telemetry, Render+mirvm, and HID I/O.
 
+mod catalog;
+mod media;
+mod pacing;
+mod persistence;
+mod schedule;
+use pacing::HighResTimer;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -7,8 +13,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aigo_media::{detect_ffmpeg, CropSetting, MediaKind, MediaLibrary};
-use aigo_proto::AIGO_VID;
-use aigo_render::{find_preset, preset_cyber_telemetry, BackgroundSpec, RenderEngine, ThemeManifest};
+use aigo_proto::{ControlRequest, AIGO_VID};
+use aigo_render::pipeline::SceneBackup;
+use aigo_render::{
+    find_preset, preset_cyber_telemetry, BackgroundSpec, RenderEngine, ThemeManifest,
+};
 use aigo_telemetry::{TelemetryMask, TelemetrySnapshot, TelemetryWorker};
 use aigo_transport::{ClientConfig, DeviceClient};
 use aigo_ui::{AppConfig, UiCommand, UiSharedState};
@@ -28,18 +37,61 @@ pub struct Coordinator {
     device: Option<Arc<DeviceClient>>,
 }
 
+struct Services {
+    visible: fn() -> bool,
+    minute: fn() -> u16,
+    foreground: fn() -> Option<String>,
+    epoch: fn() -> Option<usize>,
+    launch_updates: fn(Arc<Mutex<UiSharedState>>, Arc<AtomicBool>, PathBuf),
+    ffmpeg_available: bool,
+}
+
+fn local_minute() -> u16 {
+    let (_, clock, _, _) = aigo_telemetry::win_sysinfo::read_local_clock();
+    clock
+        .split_once(':')
+        .and_then(|(h, m)| Some(h.parse::<u16>().ok()? * 60 + m.parse::<u16>().ok()?))
+        .unwrap_or_default()
+}
+
 impl Coordinator {
     pub fn start(config: AppConfig, config_path: PathBuf) -> Self {
-        let telemetry = TelemetryWorker::spawn(config.sample_rate);
+        let telemetry = TelemetryWorker::spawn_configured(
+            config.sample_rate,
+            config.gpu_id.as_deref(),
+            config.network_adapter.clone(),
+            config.sensor_sources.clone(),
+        );
+        let services = Services {
+            visible: is_window_visible_now,
+            minute: local_minute,
+            foreground: crate::win_platform::foreground_name,
+            epoch: crate::win_platform::interactive_epoch,
+            launch_updates: crate::update::spawn,
+            ffmpeg_available: detect_ffmpeg().is_some(),
+        };
+        Self::start_with(
+            config,
+            config_path,
+            telemetry,
+            aigo_transport::WinHidBackend,
+            services,
+        )
+    }
+
+    fn start_with(
+        config: AppConfig,
+        config_path: PathBuf,
+        telemetry: TelemetryWorker,
+        backend: impl aigo_transport::DeviceBackend,
+        services: Services,
+    ) -> Self {
         let spec = telemetry.spec().clone();
 
         let shared = Arc::new(Mutex::new(UiSharedState::new(config.clone(), spec)));
         if let Ok(mut st) = shared.lock() {
-            st.ffmpeg_available = detect_ffmpeg().is_some();
-            if let Ok(lib) = MediaLibrary::load_or_create(config.media_dir.clone()) {
-                st.media_items = lib.list_items().to_vec();
-            }
-            st.saved_themes = scan_saved_themes(&config.theme_dir);
+            st.adapters = telemetry.adapters.clone();
+            st.ffmpeg_available = services.ffmpeg_available;
             let cpu_msg = format!("Telemetry started: {}", st.spec.cpu_brand);
             st.push_log(cpu_msg);
         }
@@ -49,15 +101,28 @@ impl Coordinator {
             pid: config.target_pid,
             initial_display_in_sleep: Some(config.display_in_sleep),
             initial_timeout_secs: Some(config.timeout_secs),
+            initial_brightness: Some(config.brightness),
+            initial_rotation: Some(config.rotation),
             ..ClientConfig::default()
         };
-        let device = match DeviceClient::spawn_windows(dev_cfg) {
-            Ok(c) => Some(c),
-            Err(err) => {
-                if let Ok(mut st) = shared.lock() {
-                    st.push_log(format!("Device client error: {err}"));
+        let device = if aigo_proto::find_device(AIGO_VID, config.target_pid)
+            .and_then(|d| d.verified_display())
+            .is_none()
+        {
+            shared
+                .lock()
+                .unwrap()
+                .push_log("未验证型号，仅启用离线预览");
+            None
+        } else {
+            match DeviceClient::spawn_with_backend(backend, dev_cfg) {
+                Ok(c) => Some(c),
+                Err(err) => {
+                    if let Ok(mut st) = shared.lock() {
+                        st.push_log(format!("Device client error: {err}"));
+                    }
+                    None
                 }
-                None
             }
         };
 
@@ -71,21 +136,32 @@ impl Coordinator {
 
         let initial_theme = if active_theme_path.is_file() {
             ThemeManifest::load_from_json_file(&active_theme_path)
-                .unwrap_or_else(|_| find_preset(&config.active_theme_id).unwrap_or_else(preset_cyber_telemetry))
+                .and_then(|t| {
+                    if matches!(t.background, BackgroundSpec::ScreenCapture { .. }) {
+                        Err("capture requires confirmation".into())
+                    } else {
+                        Ok(t)
+                    }
+                })
+                .unwrap_or_else(|_| {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .push_log("上次主题无法安全恢复，已切换至内置主题");
+                    find_preset(&config.active_theme_id).unwrap_or_else(preset_cyber_telemetry)
+                })
         } else {
             find_preset(&config.active_theme_id).unwrap_or_else(preset_cyber_telemetry)
         };
         if let Ok(mut st) = shared.lock() {
             st.media_crop = media_crop_from_bg(&initial_theme.background);
             st.editor.set_theme(initial_theme.clone());
+            st.editor.mark_saved();
             st.active_media_label = media_label_from_bg(&initial_theme.background);
         }
         let search_dirs = vec![config.theme_dir.clone(), PathBuf::from("themes/mirx")];
-        let initial_rot = if config.rotation != 0 {
-            Some(config.rotation)
-        } else {
-            None
-        };
+        // Hardware rotates streamed frames. The offline preview uses software rotation.
+        let initial_rot = Some(0);
 
         let t_shared = Arc::clone(&shared);
         let t_shutdown = Arc::clone(&shutdown);
@@ -95,84 +171,281 @@ impl Coordinator {
 
         let r_dev = device_arc.clone();
         let r_tel = Arc::clone(&telemetry_arc);
-        let r_cfg_path = config_path;
-        let r_active_theme_path = active_theme_path;
+        (services.launch_updates)(
+            shared.clone(),
+            shutdown.clone(),
+            config_path.with_file_name("update_state.json"),
+        );
+        let persistence::Writers {
+            configs: save_tx,
+            themes: theme_tx,
+            config_worker: writer,
+            theme_worker: theme_writer,
+        } = persistence::start(&shared, config_path, active_theme_path);
         let r_cmd_tx = cmd_tx.clone();
 
         let render_handle = thread::Builder::new()
             .name("aigo-render".to_string())
             .spawn(move || {
-                let mut engine = RenderEngine::new(initial_theme, search_dirs);
+                let (files, catalog_worker) =
+                    catalog::start(search_dirs.clone(), t_shared.clone(), r_cmd_tx.clone());
+                let mut engine = RenderEngine::try_new(initial_theme, search_dirs.clone())
+                    .unwrap_or_else(|_| {
+                        let preset = preset_cyber_telemetry();
+                        if let Ok(mut st) = t_shared.lock() {
+                            st.editor.set_theme(preset.clone());
+                            st.editor.mark_saved();
+                            st.media_crop = Default::default();
+                            st.active_media_label = None;
+                            st.push_log("背景不可用，已回退至内置主题");
+                        }
+                        RenderEngine::new(preset, search_dirs)
+                    });
                 engine.set_rotation_override(initial_rot);
                 engine.set_video_fps(config.video_fps);
-                let mut library = MediaLibrary::load_or_create(config.media_dir.clone()).ok();
-                let initial_mirx = engine.mirx_manager().discover_themes();
-                if let Ok(mut st) = t_shared.lock() {
-                    st.mirx_themes = initial_mirx;
+                if let Some(path) = config.active_mirx_path.clone() {
+                    if let Err(e) = engine.load_mirx_theme(path) {
+                        if let Ok(mut st) = t_shared.lock() {
+                            st.mirx_error = Some(e);
+                            st.push_log(".mirx 不兼容或丢失，已恢复 JSON 主题");
+                        }
+                    }
                 }
+                let (loader, decoder) = media::MediaLoader::start(r_cmd_tx.clone());
+                let (library, indexer) = media::start(config.media_dir.clone(), t_shared.clone());
                 let mut last_mirx_scan = Instant::now();
                 let mut last_tel_ts = 0u64;
                 let mut last_dev_frames = 0u64;
                 let mut last_dev_state = aigo_transport::ConnectionState::Disconnected;
                 let mut hi_timer = HighResTimer::new();
                 let mut next_tick = Instant::now();
+                let mut alert = schedule::Alert::default();
+                let mut cached = None;
+                let mut keepalive = Vec::new();
+                let mut rgb_buffer = Vec::new();
+                let mut jpeg_buffer = Vec::new();
                 let mut last_target_fps = 0u8;
                 let mut fps_frames = 0u32;
+                let mut sent_base = 0u64;
+                let mut sent_fps = 0.0;
                 let mut fps_win_start = Instant::now();
                 let mut measured_fps = 0.0f32;
                 let mut pending_cmd: Option<UiCommand> = None;
                 let mut last_visible = true;
                 let mut last_theme_mask = TelemetryMask::ALL;
-                let mut cached_hist: Vec<TelemetrySnapshot> = Vec::new();
+                let mut cached_hist: Arc<[TelemetrySnapshot]> = Arc::default();
                 let empty_snap = TelemetrySnapshot::default();
 
-                while !t_shutdown.load(Ordering::Relaxed) {
-                    // Drain all queued UI commands without blocking UI thread.
-                    if let Some(cmd) = pending_cmd.take() {
-                        handle_command(
-                            cmd,
-                            &t_shared,
-                            &mut engine,
-                            &r_dev,
-                            &r_tel,
-                            &mut library,
-                            &r_cfg_path,
-                            &r_active_theme_path,
-                            &r_cmd_tx,
-                        );
+                let scenes = std::cell::RefCell::new(crate::scenes::Scenes::default());
+                let mut last_scene = None::<Instant>;
+                let scene_original = std::cell::RefCell::new(media::OriginalView::default());
+                let ctx = Commands {
+                    epoch: services.epoch,
+                    files: &files,
+                    loader: &loader,
+                    scenes: &scenes,
+                    original: &scene_original,
+                    shared: &t_shared,
+                    device: &r_dev,
+                    telemetry: &r_tel,
+                    saves: &save_tx,
+                    themes: &theme_tx,
+                    cmd_tx: &r_cmd_tx,
+                };
+                loop {
+                    if t_shutdown.load(Ordering::Acquire) {
+                        while let Some(cmd) = pending_cmd.take().or_else(|| cmd_rx.try_recv().ok())
+                        {
+                            if matches!(
+                                cmd,
+                                UiCommand::SetAutoCheckUpdates(_)
+                                    | UiCommand::SaveConfig
+                                    | UiCommand::SaveThemeJson(_)
+                                    | UiCommand::SaveConfirmed(_, _)
+                                    | UiCommand::SaveThemeAsNew
+                                    | UiCommand::SetLanguage(_)
+                                    | UiCommand::SetTempUnit(_)
+                                    | UiCommand::SetSampleRate(_)
+                                    | UiCommand::SetSensorSource(_, _)
+                            ) {
+                                handle_command(cmd, &mut engine, &library, &ctx);
+                            }
+                        }
+                        break;
                     }
-                    while let Ok(cmd) = cmd_rx.try_recv() {
-                        handle_command(
-                            cmd,
-                            &t_shared,
-                            &mut engine,
-                            &r_dev,
-                            &r_tel,
-                            &mut library,
-                            &r_cfg_path,
-                            &r_active_theme_path,
-                            &r_cmd_tx,
-                        );
+                    let mut deferred = pending_cmd.take();
+                    for cmd in cmd_rx.try_iter().take(128) {
+                        if let Some(old) = deferred.replace(cmd) {
+                            if !coalesces(&old, deferred.as_ref().unwrap()) {
+                                handle_command(old, &mut engine, &library, &ctx);
+                            }
+                        }
                     }
-
+                    if let Some(cmd) = deferred {
+                        cached = None;
+                        handle_command(cmd, &mut engine, &library, &ctx);
+                    }
+                    if t_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if !config.scenes.is_empty()
+                        && last_scene.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                        && scenes.borrow().automatic()
+                    {
+                        last_scene = Some(Instant::now());
+                        let enabled = {
+                            let s = t_shared.lock().unwrap();
+                            s.config.scenes_enabled && s.user_power_on
+                        };
+                        if let Some(epoch) = (services.epoch)().filter(|_| {
+                            enabled
+                                && engine.mirx_manager().active().is_none()
+                                && !engine.is_capturing()
+                        }) {
+                            let minute = (services.minute)();
+                            let app = if config.scenes.iter().any(|r| r.app.is_some()) {
+                                (services.foreground)()
+                            } else {
+                                None
+                            };
+                            if (services.epoch)() != Some(epoch) {
+                                continue;
+                            }
+                            let actions = scenes.borrow_mut().evaluate(
+                                &t_shared.lock().unwrap().config,
+                                minute,
+                                app.as_deref(),
+                                Instant::now(),
+                                epoch,
+                            );
+                            for action in actions {
+                                cached = None;
+                                let revision = if matches!(
+                                    action,
+                                    UiCommand::ApplyPreset(_) | UiCommand::ApplyMediaItem(_)
+                                ) {
+                                    loader.cancel();
+                                    let mut st = t_shared.lock().unwrap();
+                                    st.load_revision = st.load_revision.wrapping_add(1);
+                                    st.load_revision
+                                } else {
+                                    0
+                                };
+                                let result = match action {
+                                    UiCommand::SetBrightness(val) => {
+                                        if let Some(dev) = &r_dev {
+                                            let _ = dev.request_setting(
+                                                ControlRequest::brightness(0, 0, val),
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    UiCommand::ApplyPreset(id) => {
+                                        if !scenes.borrow().has_visual() {
+                                            scene_original
+                                                .borrow_mut()
+                                                .restore(&t_shared, &mut engine);
+                                            continue;
+                                        } else {
+                                            find_preset(&id)
+                                                .ok_or_else(|| "invalid preset".to_owned())
+                                                .and_then(|preset| {
+                                                    scene_original.borrow_mut().backup.apply(
+                                                        &mut engine,
+                                                        preset,
+                                                        None,
+                                                    )
+                                                })
+                                        }
+                                    }
+                                    UiCommand::ApplyMediaItem(path) => {
+                                        let theme = engine.active_theme();
+                                        loader.request_scene(
+                                            revision,
+                                            epoch,
+                                            path,
+                                            (theme.width, theme.height),
+                                        );
+                                        continue;
+                                    }
+                                    _ => continue,
+                                };
+                                scene_original
+                                    .borrow_mut()
+                                    .scene_result(&t_shared, &engine, result);
+                            }
+                        }
+                    }
                     // Periodically refresh .mirx theme discovery list.
                     if last_mirx_scan.elapsed() >= Duration::from_secs(3) {
                         last_mirx_scan = Instant::now();
-                        let discovered = engine.mirx_manager().discover_themes();
+                        if engine.is_capturing() {
+                            let (index, r) = {
+                                let s = t_shared.lock().unwrap();
+                                (s.monitor_index, s.capture_region)
+                            };
+                            if index.is_some()
+                                && !aigo_media::enumerate_monitors().iter().any(|m| {
+                                    (m.x, m.y, m.width, m.height)
+                                        == (r.x, r.y, r.width as i32, r.height as i32)
+                                })
+                            {
+                                engine.stop_screen_capture();
+                                let mut s = t_shared.lock().unwrap();
+                                s.monitor_index = None;
+                                s.capture_region = Default::default();
+                                s.active_media_label = None;
+                                s.push_log("显示器已断开，停止抓屏");
+                            }
+                        }
+                        if (services.visible)()
+                            && t_shared
+                                .lock()
+                                .is_ok_and(|st| st.route == aigo_ui::AppRoute::ThemeEditor)
+                        {
+                            let _ = files.try_send(catalog::Job::Scan);
+                        }
                         if let Ok(mut st) = t_shared.lock() {
-                            st.mirx_themes = discovered;
-                            st.mirx_active_name = engine
-                                .mirx_manager()
-                                .active()
-                                .map(|a| a.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
+                            st.vm_stats = (
+                                engine.mirx_manager().reload_count(),
+                                engine.mirx_manager().text_count(),
+                                engine.mirx_manager().node_count(),
+                            );
+                            st.mirx_active_name = engine.mirx_manager().active().map(|a| {
+                                a.path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            });
                             st.mirx_error = engine.mirx_manager().last_error().map(str::to_string);
                         }
                     }
 
-                    let visible = is_window_visible_now();
-                    let theme_mask = engine.required_telemetry_mask();
+                    let visible = (services.visible)();
+                    let mut theme_mask = engine.required_telemetry_mask();
+                    if config.temperature_alert_c.is_some() {
+                        theme_mask |= TelemetryMask::EXT_SENSORS | TelemetryMask::GPU_NVML;
+                    }
+                    let asleep = crate::win_platform::system_suspended()
+                        || crate::win_platform::session_locked() && engine.is_capturing();
+                    let inactive = !visible
+                        && (r_dev.as_ref().is_none_or(|d| {
+                            !matches!(
+                                d.status().state,
+                                aigo_transport::ConnectionState::Ready
+                                    | aigo_transport::ConnectionState::Streaming
+                            )
+                        }) || !t_shared
+                            .lock()
+                            .is_ok_and(|s| display_allowed(s.user_power_on)));
+                    let collecting = visible && !asleep;
+                    if asleep || inactive {
+                        theme_mask = TelemetryMask::NONE;
+                    }
+                    r_tel.set_window_visible(collecting);
                     if visible != last_visible {
-                        r_tel.set_window_visible(visible);
+                        cached = None;
                         last_visible = visible;
                     }
                     if theme_mask != last_theme_mask {
@@ -184,88 +457,167 @@ impl Coordinator {
                         }
                     }
 
+                    if asleep || inactive {
+                        cached = None;
+                        hi_timer.set_active(false);
+                        pending_cmd = cmd_rx.recv_timeout(Duration::from_millis(100)).ok();
+                        next_tick = Instant::now();
+                        fps_win_start = next_tick;
+                        fps_frames = 0;
+                        continue;
+                    }
                     let need_tel = visible || !theme_mask.is_empty();
                     let need_hist = visible || theme_mask.contains(TelemetryMask::HISTORY);
                     let fetched_snap = if need_tel {
-                        Some(r_tel.latest())
+                        Some(r_tel.latest_shared())
                     } else {
                         None
                     };
                     let snap_ref: &TelemetrySnapshot =
-                        fetched_snap.as_ref().unwrap_or(&empty_snap);
+                        fetched_snap.as_deref().unwrap_or(&empty_snap);
                     let tel_changed = need_tel && snap_ref.timestamp_ms != last_tel_ts;
                     if need_hist && (tel_changed || cached_hist.is_empty()) {
-                        cached_hist = r_tel.history();
+                        cached_hist = r_tel.history().into();
+                    }
+                    if !visible && tel_changed {
+                        last_tel_ts = snap_ref.timestamp_ms;
                     }
                     let unit = t_shared
                         .lock()
                         .map(|s| s.config.temp_unit)
                         .unwrap_or_default();
 
-                    match engine.render_frame(snap_ref, &cached_hist, unit) {
-                        Ok(frame) => {
-                            if let Some(ref dev) = r_dev {
-                                dev.push_jpeg(frame.jpeg.clone(), current_sec());
-                            }
-                            fps_frames += 1;
-                            let fps_elapsed = fps_win_start.elapsed();
-                            if fps_elapsed >= Duration::from_millis(500) {
-                                measured_fps = fps_frames as f32 / fps_elapsed.as_secs_f32();
-                                fps_frames = 0;
-                                fps_win_start = Instant::now();
-                            }
-                            if visible {
-                                if let Ok(mut st) = t_shared.lock() {
-                                    let dev_st = r_dev.as_ref().map(|d| d.status());
-                                    let dev_changed = dev_st.as_ref().is_some_and(|d| {
-                                        d.state != last_dev_state
-                                            || (tel_changed && d.frames_sent != last_dev_frames)
-                                    });
-                                    if let Some(s) = fetched_snap {
-                                        if tel_changed {
-                                            last_tel_ts = s.timestamp_ms;
-                                            st.telemetry = s;
-                                            st.history = cached_hist.clone();
-                                        }
-                                    }
-                                    if let Some(d) = dev_st {
-                                        last_dev_state = d.state;
-                                        if tel_changed {
-                                            last_dev_frames = d.frames_sent;
-                                        }
-                                        st.device_status = d;
-                                    }
-                                    st.preview_rgb = frame.rgb;
-                                    st.preview_w = frame.width;
-                                    st.preview_h = frame.height;
-                                    st.render_ms = frame.render_ms;
-                                    st.jpeg_bytes = frame.jpeg.len();
-                                    st.live_fps = measured_fps;
-                                    st.is_capturing = engine.is_capturing();
-                                    if let Some(notice) = frame.mirx_fallback_notice {
-                                        st.push_log(notice);
-                                    }
-                                    if tel_changed || dev_changed {
-                                        st.bump();
-                                    } else {
-                                        st.bump_preview();
-                                    }
-                                }
-                            } else if let Some(notice) = frame.mirx_fallback_notice {
-                                if let Ok(mut st) = t_shared.lock() {
-                                    st.push_log(notice);
-                                }
+                    let hot = alert.sample(snap_ref, config.temperature_alert_c);
+                    engine.set_temperature_warning(hot);
+                    let next = schedule::stamp(&engine, snap_ref).map(|key| (key, hot));
+                    let fps_elapsed = fps_win_start.elapsed();
+                    if fps_elapsed >= Duration::from_millis(500) {
+                        measured_fps = fps_frames as f32 / fps_elapsed.as_secs_f32();
+                        let sent = r_dev.as_ref().map_or(0, |d| d.status().frames_sent);
+                        sent_fps =
+                            sent.saturating_sub(sent_base) as f32 / fps_elapsed.as_secs_f32();
+                        sent_base = sent;
+                        fps_frames = 0;
+                        fps_win_start = Instant::now();
+                    }
+                    if next.is_some() && cached == next {
+                        if let Some(dev) = &r_dev {
+                            if !keepalive.is_empty()
+                                && t_shared.lock().is_ok_and(|s| !s.pause_stream)
+                            {
+                                jpeg_buffer.clear();
+                                jpeg_buffer.extend_from_slice(&keepalive);
+                                jpeg_buffer = dev.push_jpeg_recycling(jpeg_buffer, current_sec());
                             }
                         }
-                        Err(err) => {
-                            if let Ok(mut st) = t_shared.lock() {
-                                st.push_log(format!("Render error: {err}"));
+                        if visible && tel_changed {
+                            let mut st = t_shared.lock().unwrap();
+                            last_tel_ts = snap_ref.timestamp_ms;
+                            st.live_fps = measured_fps;
+                            st.sent_fps = sent_fps;
+                            st.telemetry = snap_ref.clone();
+                            st.history = cached_hist.clone();
+                            if let Some(dev) = &r_dev {
+                                st.device_status = dev.status();
+                            }
+                            st.bump();
+                        }
+                    } else {
+                        match engine.render_reusing(
+                            snap_ref,
+                            &cached_hist,
+                            unit,
+                            std::mem::take(&mut rgb_buffer),
+                            std::mem::take(&mut jpeg_buffer),
+                        ) {
+                            Ok(frame) => {
+                                cached = next;
+                                keepalive.clear();
+                                if cached.is_some()
+                                    && r_dev.is_some()
+                                    && (frame.width, frame.height)
+                                        == (aigo_proto::R360_WIDTH, aigo_proto::R360_HEIGHT)
+                                {
+                                    keepalive.extend_from_slice(&frame.jpeg);
+                                }
+                                let jpeg_len = frame.jpeg.len();
+                                jpeg_buffer = frame.jpeg;
+                                rgb_buffer = frame.rgb;
+                                if let Some(ref dev) = r_dev {
+                                    if (frame.width, frame.height)
+                                        == (aigo_proto::R360_WIDTH, aigo_proto::R360_HEIGHT)
+                                        && t_shared.lock().is_ok_and(|s| !s.pause_stream)
+                                    {
+                                        jpeg_buffer =
+                                            dev.push_jpeg_recycling(jpeg_buffer, current_sec());
+                                    }
+                                }
+                                fps_frames += 1;
+                                if visible {
+                                    if let Ok(mut st) = t_shared.lock() {
+                                        let dev_st = r_dev.as_ref().map(|d| d.status());
+                                        let dev_changed = dev_st.as_ref().is_some_and(|d| {
+                                            d.state != last_dev_state
+                                                || (tel_changed && d.frames_sent != last_dev_frames)
+                                        });
+                                        if let Some(s) = fetched_snap {
+                                            if tel_changed {
+                                                last_tel_ts = s.timestamp_ms;
+                                                st.telemetry = s.as_ref().clone();
+                                                st.history = cached_hist.clone();
+                                            }
+                                        }
+                                        if let Some(d) = dev_st {
+                                            last_dev_state = d.state;
+                                            if tel_changed {
+                                                last_dev_frames = d.frames_sent;
+                                            }
+                                            st.device_status = d;
+                                        }
+                                        if let Some(prev) = Arc::get_mut(&mut st.preview_rgb) {
+                                            std::mem::swap(prev, &mut rgb_buffer);
+                                        } else {
+                                            // The painter still owns the prior frame.
+                                            st.preview_rgb =
+                                                Arc::new(std::mem::take(&mut rgb_buffer));
+                                        }
+                                        st.preview_w = frame.width;
+                                        st.preview_h = frame.height;
+                                        st.render_ms = frame.render_ms;
+                                        st.frame_stages_ms =
+                                            [frame.decode_ms, frame.compose_ms, frame.encode_ms];
+                                        st.jpeg_bytes = jpeg_len;
+                                        st.live_fps = measured_fps;
+                                        st.sent_fps = sent_fps;
+                                        st.is_capturing = engine.is_capturing();
+                                        if let Some(notice) = frame.mirx_fallback_notice {
+                                            if st.logs.back() != Some(&notice) {
+                                                st.push_log(notice);
+                                            }
+                                        }
+                                        if tel_changed || dev_changed {
+                                            st.bump();
+                                        } else {
+                                            st.bump_preview();
+                                        }
+                                    }
+                                } else if let Some(notice) = frame.mirx_fallback_notice {
+                                    if let Ok(mut st) = t_shared.lock() {
+                                        if st.logs.back() != Some(&notice) {
+                                            st.push_log(notice);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut st) = t_shared.lock() {
+                                    st.push_log(format!("Render error: {err}"));
+                                }
                             }
                         }
                     }
-
                     let target_fps = engine.target_fps().max(1);
-                    hi_timer.set_active(target_fps >= 8);
+                    hi_timer.set_active(cached.is_none() && target_fps >= 8);
                     if target_fps != last_target_fps {
                         last_target_fps = target_fps;
                         next_tick = Instant::now();
@@ -279,30 +631,36 @@ impl Coordinator {
                         if t_shutdown.load(Ordering::Relaxed) {
                             break;
                         }
-                        if rem > Duration::from_millis(3) {
-                            let wait = (rem - Duration::from_millis(2)).min(Duration::from_millis(25));
-                            match cmd_rx.recv_timeout(wait) {
-                                Ok(cmd) => {
-                                    pending_cmd = Some(cmd);
+                        // The absolute deadline absorbs timer jitter. Commands wake the
+                        // render thread directly, including during the last milliseconds.
+                        match pacing::wait(&cmd_rx, rem) {
+                            Ok(cmd) => {
+                                pending_cmd = Some(cmd);
+                                next_tick = Instant::now();
+                                break;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                if !last_visible && (services.visible)() {
+                                    cached = None;
+                                    last_visible = true;
+                                    next_tick = Instant::now();
                                     break;
                                 }
-                                Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    if !last_visible && is_window_visible_now() {
-                                        r_tel.set_window_visible(true);
-                                        last_visible = true;
-                                        break;
-                                    }
-                                }
-                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
                             }
-                        } else if target_fps >= 8 {
-                            thread::yield_now();
-                        } else {
-                            thread::sleep(rem);
-                            break;
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 }
+                drop(loader);
+                let _ = decoder.join();
+                drop(files);
+                let _ = catalog_worker.join();
+                drop(library);
+                let _ = indexer.join();
+                drop(theme_tx);
+                let _ = theme_writer.join();
+                drop(save_tx);
+                let _ = writer.join();
             })
             .expect("spawn render thread");
 
@@ -334,9 +692,7 @@ impl Coordinator {
 
     pub fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        if let Some(h) = self.render_handle.take() {
-            let _ = h.join();
-        }
+
         if let Some(ref d) = self.device {
             let keep_on = self
                 .shared
@@ -344,6 +700,9 @@ impl Coordinator {
                 .map(|s| s.config.display_in_sleep && display_allowed(s.user_power_on))
                 .unwrap_or(false);
             d.suspend_for_shutdown(keep_on);
+        }
+        if let Some(h) = self.render_handle.take() {
+            let _ = h.join();
         }
         if let Some(t) = self.telemetry.take() {
             t.shutdown();
@@ -364,524 +723,21 @@ fn display_allowed(user_on: bool) -> bool {
     user_on && !crate::win_platform::locked_for_sleep()
 }
 
-fn handle_command(
-    cmd: UiCommand,
-    shared: &Arc<Mutex<UiSharedState>>,
-    engine: &mut RenderEngine,
-    device: &Option<Arc<DeviceClient>>,
-    telemetry: &Arc<TelemetryWorker>,
-    library: &mut Option<MediaLibrary>,
-    config_path: &PathBuf,
-    active_theme_path: &PathBuf,
-    cmd_tx: &mpsc::Sender<UiCommand>,
-) {
-    let mut log_msg: Option<String> = None;
-    match cmd {
-        UiCommand::SetBrightness(val) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.brightness = val.min(100);
-            }
-            if let Some(dev) = device {
-                log_msg = Some(format!("brightness={val}: {:?}", dev.set_brightness(val).map(|r| r.status_code)));
-            }
-        }
-        UiCommand::SetRotate(deg) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.rotation = deg;
-            }
-            engine.set_rotation_override(Some(deg));
-            if let Some(dev) = device {
-                log_msg = Some(format!("rotate={deg}: {:?}", dev.set_rotate(deg).map(|r| r.status_code)));
-            }
-        }
-        UiCommand::SetTimeout(sec) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.timeout_secs = sec;
-            }
-            if let Some(dev) = device {
-                log_msg = Some(format!("timeout={sec}: {:?}", dev.set_timeout(sec).map(|r| r.status_code)));
-            }
-        }
-        UiCommand::SetPower(_) | UiCommand::SyncSessionPower => {
-            let user_on = {
-                let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-                if let UiCommand::SetPower(on) = cmd {
-                    st.user_power_on = on;
-                }
-                st.user_power_on
-            };
-            // System events can only remove their own reason for keeping the LCD dark.
-            if let Some(dev) = device {
-                if !crate::win_platform::system_suspended() {
-                    let resume = display_allowed(user_on);
-                    log_msg = Some(format!("power={resume}: {:?}", dev.set_power(resume).map(|r| r.status_code)));
-                }
-            }
-        }
-        UiCommand::SetDisplayInSleep(en) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.display_in_sleep = en;
-            }
-            if let Some(dev) = device {
-                log_msg = Some(format!("displayInSleep={en}: {:?}", dev.set_display_in_sleep(en).map(|r| r.status_code)));
-            }
-        }
-        UiCommand::SetMode(m) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.mode = m;
-            }
-            if let Some(dev) = device {
-                log_msg = Some(format!("mode={m}: {:?}", dev.set_mode(m).map(|r| r.status_code)));
-            }
-        }
-        UiCommand::SetRealtime(en) => {
-            if let Some(dev) = device {
-                log_msg = Some(format!("realtime={en}: {:?}", dev.set_realtime_display(en).map(|r| r.status_code)));
-            }
-        }
-        UiCommand::ProbeDevice => {
-            if let Some(dev) = device {
-                match dev.probe_conn() {
-                    Ok(info) => log_msg = Some(format!("PROBE OK: sn={:?} br={:?} deg={:?}", info.sn, info.brightness, info.degree)),
-                    Err(e) => log_msg = Some(format!("PROBE ERR: {e}")),
-                }
-            }
-        }
-        UiCommand::ApplyPreset(id) => {
-            if let Some(preset) = find_preset(&id) {
-                let _ = engine.apply_theme(preset.clone());
-                let _ = preset.save_to_json_file(active_theme_path);
-                if let Ok(mut st) = shared.lock() {
-                    st.config.active_theme_id = preset.id.clone();
-                    st.editor.set_theme(preset);
-                    st.active_media_label = None;
-                    st.push_log(format!("Applied preset: {id}"));
-                }
-            }
-        }
-        UiCommand::ApplyTheme(theme) => {
-            if let Err(e) = engine.apply_theme(theme.clone()) {
-                log_msg = Some(format!("ApplyTheme error: {e}"));
-            } else {
-                let _ = theme.save_to_json_file(active_theme_path);
-                if let Ok(mut st) = shared.lock() {
-                    st.active_media_label = media_label_from_bg(&theme.background);
-                }
-            }
-        }
-        UiCommand::SaveThemeJson(path) => {
-            let _ = engine.active_theme().save_to_json_file(active_theme_path);
-            let res = engine.active_theme().save_to_json_file(&path);
-            match res {
-                Ok(()) => {
-                    let fname = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    if let Ok(mut st) = shared.lock() {
-                        st.saved_themes = scan_saved_themes(&st.config.theme_dir);
-                        st.last_save_notice = Some(format!("已保存：{fname}"));
-                        st.push_log(format!("Saved theme: {}", path.display()));
-                    }
-                }
-                Err(e) => {
-                    if let Ok(mut st) = shared.lock() {
-                        st.last_save_notice = Some(format!("保存失败：{e}"));
-                        st.push_log(format!("Save theme error: {e}"));
-                    }
-                }
-            }
-        }
-        UiCommand::SaveThemeAsNew => {
-            let dir = shared
-                .lock()
-                .map(|s| s.config.theme_dir.clone())
-                .unwrap_or_else(|_| PathBuf::from("themes"));
-            let _ = std::fs::create_dir_all(&dir);
-            let mut idx = 1usize;
-            let (new_id, out_path) = loop {
-                let id = format!("custom_{idx}");
-                let p = dir.join(format!("{id}.json"));
-                if !p.exists() {
-                    break (id, p);
-                }
-                idx += 1;
-            };
-            let mut theme = engine.active_theme().clone();
-            theme.id = new_id.clone();
-            theme.name = format!("自定义主题 {idx}");
-            match theme.save_to_json_file(&out_path) {
-                Ok(()) => {
-                    let _ = engine.apply_theme(theme.clone());
-                    let _ = theme.save_to_json_file(active_theme_path);
-                    if let Ok(mut st) = shared.lock() {
-                        st.editor.set_theme(theme);
-                        st.saved_themes = scan_saved_themes(&dir);
-                        st.last_save_notice = Some(format!("已另存为：{new_id}.json"));
-                        st.push_log(format!("Saved new theme: {}", out_path.display()));
-                    }
-                }
-                Err(e) => log_msg = Some(format!("另存主题失败: {e}")),
-            }
-        }
-        UiCommand::ExportThemeDialog => {
-            let (dir, default_name) = shared
-                .lock()
-                .map(|s| {
-                    (
-                        s.config.theme_dir.clone(),
-                        format!("{}.json", s.editor.theme().id),
-                    )
-                })
-                .unwrap_or_else(|_| (PathBuf::from("themes"), "theme.json".to_string()));
-            let tx = cmd_tx.clone();
-            let _ = thread::Builder::new()
-                .name("aigo-theme-export".into())
-                .spawn(move || {
-                    if let Some(path) = pick_theme_save_file(&dir, &default_name) {
-                        let _ = tx.send(UiCommand::SaveThemeJson(path));
-                    }
-                });
-        }
-        UiCommand::ImportThemeDialog => {
-            let dir = shared
-                .lock()
-                .map(|s| s.config.theme_dir.clone())
-                .unwrap_or_else(|_| PathBuf::from("themes"));
-            let tx = cmd_tx.clone();
-            let _ = thread::Builder::new()
-                .name("aigo-theme-import".into())
-                .spawn(move || {
-                    if let Some(path) = pick_theme_open_file(&dir) {
-                        let _ = tx.send(UiCommand::LoadSavedTheme(path));
-                    }
-                });
-        }
-        UiCommand::LoadSavedTheme(path) => match ThemeManifest::load_from_json_file(&path) {
-            Ok(theme) => {
-                let res = engine.apply_theme(theme.clone());
-                match res {
-                    Ok(()) => {
-                        let _ = theme.save_to_json_file(active_theme_path);
-                        let fname = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        if let Ok(mut st) = shared.lock() {
-                            st.media_crop = media_crop_from_bg(&theme.background);
-                            st.active_media_label = media_label_from_bg(&theme.background);
-                            st.editor.set_theme(theme);
-                            st.last_save_notice = Some(format!("已加载：{fname}"));
-                            st.push_log(format!("Loaded theme: {}", path.display()));
-                        }
-                    }
-                    Err(e) => {
-                        if let Ok(mut st) = shared.lock() {
-                            st.last_save_notice = Some(format!("加载失败：{e}"));
-                            st.push_log(format!("Load theme bg error: {e}"));
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                if let Ok(mut st) = shared.lock() {
-                    st.last_save_notice = Some(format!("读取失败：{e}"));
-                    st.push_log(format!("Load theme error: {e}"));
-                }
-            }
-        },
-        UiCommand::DeleteSavedTheme(path) => {
-            if std::fs::remove_file(&path).is_ok() {
-                if let Ok(mut st) = shared.lock() {
-                    st.saved_themes = scan_saved_themes(&st.config.theme_dir);
-                    st.last_save_notice = Some("已删除主题文件".to_string());
-                    st.push_log(format!("Deleted theme: {}", path.display()));
-                }
-            }
-        }
-        UiCommand::OpenThemesFolder => {
-            if let Ok(st) = shared.lock() {
-                open_folder_in_explorer(&st.config.theme_dir);
-            }
-        }
-        UiCommand::LoadMirx(path) => {
-            match engine.load_mirx_theme(path.clone()) {
-                Ok(()) => {
-                    let fname = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    if let Ok(mut st) = shared.lock() {
-                        st.mirx_active_name = Some(fname.clone());
-                        st.mirx_error = None;
-                        st.last_save_notice = Some(format!("已运行 .mirx：{fname}"));
-                        st.push_log(format!("Loaded .mirx: {}", path.display()));
-                    }
-                }
-                Err(e) => {
-                    if let Ok(mut st) = shared.lock() {
-                        st.mirx_error = Some(e.clone());
-                        st.last_save_notice = Some(format!(".mirx 加载失败：{e}"));
-                        st.push_log(format!("MIRX rejected: {e}"));
-                    }
-                }
-            }
-        }
-        UiCommand::ReloadMirx => {
-            let discovered = engine.mirx_manager().discover_themes();
-            let res = engine.mirx_manager_mut().poll_hot_reload();
-            if let Ok(mut st) = shared.lock() {
-                st.mirx_themes = discovered;
-                st.mirx_active_name = engine
-                    .mirx_manager()
-                    .active()
-                    .map(|a| a.path.file_name().unwrap_or_default().to_string_lossy().into_owned());
-                st.mirx_error = engine.mirx_manager().last_error().map(str::to_string);
-                match res {
-                    Ok(true) => {
-                        st.last_save_notice = Some("已热重载 .mirx 模块".to_string());
-                        st.push_log("Hot-reloaded active .mirx theme");
-                    }
-                    Ok(false) => {
-                        st.last_save_notice = Some("已刷新 .mirx 列表（无变更）".to_string());
-                        st.push_log("Refreshed .mirx list (no active change)");
-                    }
-                    Err(e) => {
-                        st.last_save_notice = Some(format!("热重载失败：{e}"));
-                        st.push_log(format!("Hot-reload failed: {e}"));
-                    }
-                }
-            }
-        }
-        UiCommand::UnloadMirx => {
-            engine.unload_mirx();
-            if let Ok(mut st) = shared.lock() {
-                st.mirx_active_name = None;
-                st.mirx_error = None;
-                st.last_save_notice = Some("已切换回 JSON 主题".to_string());
-                st.push_log("Unloaded .mirx theme (switched back to Track A JSON)");
-            }
-        }
-        UiCommand::PickImageOrGif => {
-            let tx = cmd_tx.clone();
-            let _ = thread::Builder::new().name("aigo-file-dialog".into()).spawn(move || {
-                if let Some(path) = pick_media_file(false) {
-                    let _ = tx.send(UiCommand::ApplyMediaItem(path));
-                }
-            });
-        }
-        UiCommand::PickVideo => {
-            let tx = cmd_tx.clone();
-            let _ = thread::Builder::new().name("aigo-file-dialog".into()).spawn(move || {
-                if let Some(path) = pick_media_file(true) {
-                    let _ = tx.send(UiCommand::ApplyMediaItem(path));
-                }
-            });
-        }
-        UiCommand::ApplyMediaItem(path) => {
-            let Some(kind) = MediaKind::from_path(&path) else {
-                if let Ok(mut st) = shared.lock() {
-                    st.push_log(format!("不支持的文件格式: {}", path.display()));
-                }
-                return;
-            };
-            let path_str = path.to_string_lossy().into_owned();
-            let crop = shared.lock().map(|s| s.media_crop.clone()).unwrap_or_default();
-            let res = match kind {
-                MediaKind::Image => engine.set_image_background(path_str.clone(), crop),
-                MediaKind::Gif => engine.set_gif_background(path_str.clone(), crop),
-                MediaKind::Video => engine.set_video_background(path_str.clone(), crop),
-            };
-            match res {
-                Ok(()) => {
-                    // Add to persistent media library if not already present.
-                    if let Some(lib) = library.as_mut() {
-                        if !lib.list_items().iter().any(|it| it.path == path) {
-                            let _ = lib.import_file(&path, CropSetting::default());
-                        }
-                        if let Ok(mut st) = shared.lock() {
-                            st.media_items = lib.list_items().to_vec();
-                        }
-                    }
-                    let saved = engine.active_theme().clone();
-                    let _ = saved.save_to_json_file(active_theme_path);
-                    let label = media_label_from_bg(&saved.background);
-                    if let Ok(mut st) = shared.lock() {
-                        st.editor.set_theme(saved);
-                        st.active_media_label = label.clone();
-                        st.push_log(format!("已投放媒体: {}", label.unwrap_or(path_str)));
-                    }
-                }
-                Err(e) => {
-                    log_msg = Some(format!("媒体投放失败: {e}"));
-                }
-            }
-        }
-        UiCommand::UpdateMediaCrop(crop) => {
-            if let Err(e) = engine.update_media_crop(crop.clone()) {
-                log_msg = Some(format!("裁剪更新失败: {e}"));
-            } else {
-                let saved = engine.active_theme().clone();
-                let _ = saved.save_to_json_file(active_theme_path);
-                if let Ok(mut st) = shared.lock() {
-                    st.media_crop = crop;
-                    st.editor.set_theme(saved);
-                    st.bump_preview();
-                }
-            }
-        }
-        UiCommand::ResetMediaCrop => {
-            let crop = CropSetting::default();
-            let _ = engine.update_media_crop(crop.clone());
-            let saved = engine.active_theme().clone();
-            let _ = saved.save_to_json_file(active_theme_path);
-            if let Ok(mut st) = shared.lock() {
-                st.media_crop = crop;
-                st.editor.set_theme(saved);
-                st.push_log("已重置画面缩放与位置".to_string());
-            }
-        }
-        UiCommand::ClearMediaBackground => {
-            engine.clear_media_background();
-            let saved = engine.active_theme().clone();
-            let _ = saved.save_to_json_file(active_theme_path);
-            if let Ok(mut st) = shared.lock() {
-                st.editor.set_theme(saved);
-                st.active_media_label = None;
-                st.push_log("已恢复默认深色渐变背景".to_string());
-            }
-        }
-        UiCommand::ToggleOsdOverlay => {
-            let next = !engine.active_theme().osd_enabled;
-            engine.set_osd_enabled(next);
-            let saved = engine.active_theme().clone();
-            let _ = saved.save_to_json_file(active_theme_path);
-            if let Ok(mut st) = shared.lock() {
-                st.editor.set_theme(saved);
-                st.push_log(if next {
-                    "已开启硬件数据叠加".to_string()
-                } else {
-                    "已关闭硬件数据叠加（纯净画面）".to_string()
-                });
-            }
-        }
-        UiCommand::DeleteMediaItem(id) => {
-            if let Some(lib) = library.as_mut() {
-                if lib.remove_item(&id).unwrap_or(false) {
-                    if let Ok(mut st) = shared.lock() {
-                        st.media_items = lib.list_items().to_vec();
-                        st.push_log("已从素材库移除".to_string());
-                    }
-                }
-            }
-        }
-        UiCommand::StartCapture(region) => {
-            log_msg = Some(match engine.start_screen_capture(region) {
-                Ok(()) => {
-                    if let Ok(mut st) = shared.lock() {
-                        st.active_media_label = Some("桌面区域实时捕捉".to_string());
-                    }
-                    "已开启桌面区域实时捕捉".to_string()
-                }
-                Err(e) => format!("Screen capture error: {e}"),
-            });
-        }
-        UiCommand::StopCapture => {
-            engine.stop_screen_capture();
-            if let Ok(mut st) = shared.lock() {
-                st.active_media_label = None;
-            }
-            log_msg = Some("已停止桌面区域捕捉".to_string());
-        }
-        UiCommand::ImportMedia(path) => {
-            if let Some(lib) = library.as_mut() {
-                match lib.import_file(&path, Default::default()) {
-                    Ok(item) => {
-                        if let Ok(mut st) = shared.lock() {
-                            st.media_items = lib.list_items().to_vec();
-                            st.push_log(format!("Imported media: {}", item.name));
-                        }
-                    }
-                    Err(e) => log_msg = Some(format!("Import error: {e}")),
-                }
-            }
-        }
-        UiCommand::SetLanguage(lang) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.language = lang;
-                st.push_log(format!("Language: {}", lang.label()));
-            }
-        }
-        UiCommand::SetTempUnit(unit) => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.temp_unit = unit;
-                st.push_log(format!("Temp unit: {}", unit.suffix()));
-            }
-        }
-        UiCommand::SetSampleRate(rate) => {
-            telemetry.set_sample_rate(rate);
-            if let Ok(mut st) = shared.lock() {
-                st.config.sample_rate = rate;
-                st.push_log(format!("Sample rate: {}", rate.as_str()));
-            }
-        }
-        UiCommand::ToggleSleepOnLock => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.sleep_on_lock = !st.config.sleep_on_lock;
-                set_sleep_on_lock_flag(st.config.sleep_on_lock);
-                let _ = st.config.save(config_path);
-            }
-        }
-        UiCommand::ToggleAutostart => {
-            let next = shared.lock().map(|s| !s.config.autostart).unwrap_or(false);
-            match set_autostart(next) {
-                Ok(()) => {
-                    if let Ok(mut st) = shared.lock() {
-                        st.config.autostart = next;
-                        let _ = st.config.save(config_path);
-                        st.push_log(if next {
-                            "已开启开机自启（启动后自动最小化到托盘）".to_string()
-                        } else {
-                            "已关闭开机自启".to_string()
-                        });
-                    }
-                }
-                Err(e) => log_msg = Some(format!("Autostart error: {e}")),
-            }
-        }
-        UiCommand::ToggleMinimizeToTray => {
-            if let Ok(mut st) = shared.lock() {
-                st.config.minimize_to_tray = !st.config.minimize_to_tray;
-                set_minimize_to_tray_flag(st.config.minimize_to_tray);
-                let _ = st.config.save(config_path);
-            }
-        }
-        UiCommand::SetVideoFps(fps) => {
-            let clamped = fps.clamp(5, 30);
-            engine.set_video_fps(clamped);
-            if let Ok(mut st) = shared.lock() {
-                st.config.video_fps = clamped;
-                let _ = st.config.save(config_path);
-                st.push_log(format!("已设置视频帧率: {clamped} FPS"));
-            }
-        }
-        UiCommand::SaveConfig => {
-            if let Ok(st) = shared.lock() {
-                log_msg = Some(match st.config.save(config_path) {
-                    Ok(()) => format!("Saved config to {}", config_path.display()),
-                    Err(e) => format!("Save config error: {e}"),
-                });
-            }
-        }
-    }
-
-    if let Some(msg) = log_msg {
-        if let Ok(mut st) = shared.lock() {
-            st.push_log(msg);
-        }
-    }
+struct Commands<'a> {
+    epoch: fn() -> Option<usize>,
+    files: &'a mpsc::SyncSender<catalog::Job>,
+    loader: &'a media::MediaLoader,
+    original: &'a std::cell::RefCell<media::OriginalView>,
+    scenes: &'a std::cell::RefCell<crate::scenes::Scenes>,
+    shared: &'a Arc<Mutex<UiSharedState>>,
+    device: &'a Option<Arc<DeviceClient>>,
+    telemetry: &'a Arc<TelemetryWorker>,
+    saves: &'a persistence::Latest<AppConfig>,
+    themes: &'a persistence::Latest<ThemeManifest>,
+    cmd_tx: &'a mpsc::Sender<UiCommand>,
 }
-
+mod commands;
+use commands::handle_command;
 fn scan_saved_themes(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -889,7 +745,16 @@ fn scan_saved_themes(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")) {
+        if p.extension().is_some_and(|e| e == "aigo") && p.join("layout.json").is_file() {
+            if let Some(name) = p.file_stem().and_then(|s| s.to_str()) {
+                out.push((name.into(), p.join("layout.json")));
+            }
+            continue;
+        }
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
             let label = p
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -947,72 +812,138 @@ fn current_sec() -> u8 {
         .unwrap_or(0)
 }
 
-#[cfg(windows)]
-struct HighResTimer {
-    begin_fn: Option<unsafe extern "system" fn(u32) -> u32>,
-    end_fn: Option<unsafe extern "system" fn(u32) -> u32>,
-    active: bool,
+fn coalesces(a: &UiCommand, b: &UiCommand) -> bool {
+    use UiCommand::*;
+    matches!(
+        (a, b),
+        (SetBrightness(_), SetBrightness(_))
+            | (UpdateMediaCrop(_), UpdateMediaCrop(_))
+            | (ApplyTheme(_), ApplyTheme(_))
+    )
 }
 
-#[cfg(windows)]
-impl HighResTimer {
-    fn new() -> Self {
-        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-        let wide: Vec<u16> = "winmm.dll".encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            let h = LoadLibraryW(wide.as_ptr());
-            if h.is_null() {
-                return Self {
-                    begin_fn: None,
-                    end_fn: None,
-                    active: false,
-                };
-            }
-            let begin_fn = GetProcAddress(h, c"timeBeginPeriod".as_ptr() as *const u8)
-                .map(|p| std::mem::transmute_copy::<_, unsafe extern "system" fn(u32) -> u32>(&p));
-            let end_fn = GetProcAddress(h, c"timeEndPeriod".as_ptr() as *const u8)
-                .map(|p| std::mem::transmute_copy::<_, unsafe extern "system" fn(u32) -> u32>(&p));
-            Self {
-                begin_fn,
-                end_fn,
-                active: false,
-            }
-        }
-    }
-
-    fn set_active(&mut self, want: bool) {
-        if want == self.active {
-            return;
-        }
-        if want {
-            if let Some(f) = self.begin_fn {
-                unsafe {
-                    let _ = f(1);
-                }
-            }
-        } else if let Some(f) = self.end_fn {
-            unsafe {
-                let _ = f(1);
-            }
-        }
-        self.active = want;
+#[test]
+fn preserve_command_barriers() {
+    use UiCommand::*;
+    assert!(coalesces(&SetBrightness(1), &SetBrightness(2)));
+    for cmd in [SetPower(false), SaveConfig, CheckUpdatesNow] {
+        assert!(!coalesces(&SetBrightness(1), &cmd));
     }
 }
 
-#[cfg(windows)]
-impl Drop for HighResTimer {
-    fn drop(&mut self) {
-        self.set_active(false);
-    }
-}
-
-#[cfg(not(windows))]
-struct HighResTimer;
-
-#[cfg(not(windows))]
-impl HighResTimer {
-    fn new() -> Self {
-        Self
-    }
-    fn set_active(&mut self, _want: bool) {}
+#[test]
+fn isolated_coordinator_scene_shortcuts_shutdown_and_restart() {
+    use aigo_transport::MockBackend;
+    let root = std::env::temp_dir().join(format!(
+        "aigo-coordinator-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("config.json");
+    let active = root.join("active_theme.json");
+    let mut config: AppConfig = serde_json::from_str(
+        r#"{"auto_check_updates":false,"brightness":75,
+        "scenes_enabled":true,"scenes":[{"start":1320,"end":360,"preset":"minimal"},
+        {"app":"sample.exe","preset":"clock","brightness":32}]}"#,
+    )
+    .unwrap();
+    config.media_dir = root.join("media");
+    config.theme_dir = root.join("themes");
+    let start = |cfg: AppConfig, backend: MockBackend| {
+        let snapshot = TelemetrySnapshot {
+            timestamp_ms: 777,
+            cpu_usage_pct: 32.0,
+            ..Default::default()
+        };
+        let telemetry =
+            TelemetryWorker::from_snapshot(Default::default(), snapshot, cfg.sample_rate);
+        Coordinator::start_with(
+            cfg,
+            path.clone(),
+            telemetry,
+            backend,
+            Services {
+                visible: || true,
+                minute: || 5,
+                foreground: || Some("SAMPLE.EXE".into()),
+                epoch: || Some(8),
+                launch_updates: |_, _, _| {},
+                ffmpeg_available: false,
+            },
+        )
+    };
+    let wait = |ok: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < until, "mock coordinator did not settle");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mock = MockBackend::new();
+    let mut app = start(config, mock.clone());
+    wait(&|| {
+        let s = app.shared.lock().unwrap();
+        s.editor.theme().id == "clean_clock"
+            && s.telemetry.timestamp_ms == 777
+            && s.preview_rgb.len() == 320 * 320 * 3
+    });
+    wait(&|| {
+        let state = mock.state.lock().unwrap();
+        state.brightness == 32 && !state.received_frames.is_empty()
+    });
+    assert!(!active.exists());
+    assert!(!app.shared.lock().unwrap().editor.is_dirty());
+    assert!(!app.shared.lock().unwrap().editor.can_undo());
+    assert_eq!(app.shared.lock().unwrap().config.brightness, 75);
+    let tx = app.cmd_tx.clone();
+    tx.send(UiCommand::ApplyMediaItem(root.join("missing.gif")))
+        .unwrap();
+    wait(&|| app.shared.lock().unwrap().media_notice.is_some());
+    assert_eq!(app.shared.lock().unwrap().editor.theme().id, "clean_clock");
+    tx.send(UiCommand::SetScenes(false)).unwrap();
+    wait(&|| app.shared.lock().unwrap().editor.theme().id == "cyber_telemetry");
+    wait(&|| mock.state.lock().unwrap().brightness == 75);
+    assert!(!app.shared.lock().unwrap().editor.is_dirty());
+    tx.send(UiCommand::SessionShortcut {
+        epoch: 7,
+        menu_id: 1020,
+    })
+    .unwrap();
+    tx.send(UiCommand::SessionShortcut {
+        epoch: 8,
+        menu_id: 1011,
+    })
+    .unwrap();
+    wait(&|| app.shared.lock().unwrap().editor.theme().id == "minimal_ring");
+    assert_eq!(app.shared.lock().unwrap().config.brightness, 75);
+    tx.send(UiCommand::SessionShortcut {
+        epoch: 8,
+        menu_id: 1021,
+    })
+    .unwrap();
+    wait(&|| mock.state.lock().unwrap().brightness == 50);
+    tx.send(UiCommand::SaveConfig).unwrap();
+    app.stop();
+    assert!(tx.send(UiCommand::SaveConfig).is_err());
+    let cfg = AppConfig::load(&path).unwrap();
+    assert!(!cfg.scenes_enabled && !cfg.auto_check_updates);
+    assert_eq!(cfg.brightness, 50);
+    assert_eq!(
+        ThemeManifest::load_from_json_file(&active).unwrap().id,
+        "minimal_ring"
+    );
+    assert!(!mock.state.lock().unwrap().realtime_enabled);
+    assert!(!mock.state.lock().unwrap().powered_on);
+    let second = MockBackend::new();
+    let mut app = start(cfg, second.clone());
+    wait(&|| !second.state.lock().unwrap().received_frames.is_empty());
+    assert_eq!(second.state.lock().unwrap().brightness, 50);
+    assert_eq!(app.shared.lock().unwrap().editor.theme().id, "minimal_ring");
+    app.stop();
+    assert!(!root.join("update_state.json").exists());
+    std::fs::remove_dir_all(&root).unwrap();
 }

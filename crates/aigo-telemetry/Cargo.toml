@@ -16,3 +16,6 @@ serde_json = { workspace = true, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+[features]
+live-test = []

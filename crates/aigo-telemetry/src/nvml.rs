@@ -60,6 +60,7 @@ pub struct NvmlReader {
     module: HMODULE,
     device: *mut c_void,
     name: String,
+    adapters: Vec<(String, String)>,
     driver: String,
     fn_shutdown: FnShutdown,
     fn_get_temp: Option<FnGetTemp>,
@@ -86,16 +87,24 @@ impl Drop for NvmlReader {
 }
 
 impl NvmlReader {
-    /// Attempts to load `nvml.dll` and bind to GPU index 0. Returns `None` if unavailable.
     pub fn try_new() -> Option<Self> {
-        let candidates = [
-            "C:\\Windows\\System32\\nvml.dll",
-            "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll",
-            "nvml.dll",
-        ];
+        Self::for_adapter(None)
+    }
 
+    pub fn adapters(&self) -> &[(String, String)] {
+        &self.adapters
+    }
+
+    pub fn for_adapter(preferred: Option<&str>) -> Option<Self> {
+        let candidates = [
+            std::env::var_os("SystemRoot")
+                .map(|p| std::path::PathBuf::from(p).join(r"System32\nvml.dll")),
+            std::env::var_os("ProgramFiles")
+                .map(|p| std::path::PathBuf::from(p).join(r"NVIDIA Corporation\NVSMI\nvml.dll")),
+        ];
         let mut module: HMODULE = null_mut();
-        for path in candidates {
+        for path in candidates.into_iter().flatten().filter(|p| p.is_absolute()) {
+            let path = path.to_str()?;
             let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
             let h = unsafe { LoadLibraryW(wide.as_ptr()) };
             if !h.is_null() {
@@ -107,41 +116,62 @@ impl NvmlReader {
             return None;
         }
 
-        let fn_init: FnInitV2 = unsafe { load_sym(module, c"nvmlInit_v2") }?;
-        let fn_shutdown: FnShutdown = unsafe { load_sym(module, c"nvmlShutdown") }?;
-        let fn_get_handle: FnGetHandle = unsafe { load_sym(module, c"nvmlDeviceGetHandleByIndex_v2") }?;
-
-        if unsafe { fn_init() } != NVML_SUCCESS {
+        // Every required-symbol failure releases the module, even on partial driver installs.
+        let (Some(init), Some(fn_shutdown), Some(handle)) = (unsafe {
+            (
+                load_sym::<FnInitV2>(module, c"nvmlInit_v2"),
+                load_sym::<FnShutdown>(module, c"nvmlShutdown"),
+                load_sym::<FnGetHandle>(module, c"nvmlDeviceGetHandleByIndex_v2"),
+            )
+        }) else {
+            unsafe { FreeLibrary(module) };
+            return None;
+        };
+        if unsafe { init() } != NVML_SUCCESS {
             unsafe { FreeLibrary(module) };
             return None;
         }
-
-        let mut device: *mut c_void = null_mut();
-        if unsafe { fn_get_handle(0, &mut device) } != NVML_SUCCESS || device.is_null() {
-            unsafe {
-                let _ = fn_shutdown();
-                FreeLibrary(module);
-            }
-            return None;
+        type Count = unsafe extern "C" fn(*mut u32) -> i32;
+        let count = unsafe { load_sym::<Count>(module, c"nvmlDeviceGetCount_v2") };
+        let name_fn = unsafe { load_sym::<FnGetName>(module, c"nvmlDeviceGetName") };
+        let uuid = unsafe { load_sym::<FnGetName>(module, c"nvmlDeviceGetUUID") };
+        let mut n = 1;
+        if count.is_some_and(|f| unsafe { f(&mut n) } != NVML_SUCCESS) {
+            n = 1;
         }
-
-        let fn_get_name: Option<FnGetName> = unsafe { load_sym(module, c"nvmlDeviceGetName") };
-        let fn_get_driver: Option<FnGetDriver> =
-            unsafe { load_sym(module, c"nvmlSystemGetDriverVersion") };
-
-        let name = fn_get_name
-            .and_then(|f| {
-                let mut buf = [0u8; 96];
-                if unsafe { f(device, buf.as_mut_ptr() as *mut c_char, buf.len() as u32) }
-                    == NVML_SUCCESS
-                {
+        let mut adapters = vec![];
+        let mut handles = vec![];
+        for index in 0..n.min(64) {
+            let mut dev = null_mut();
+            if unsafe { handle(index, &mut dev) } != NVML_SUCCESS || dev.is_null() {
+                continue;
+            }
+            let query = |f: FnGetName| {
+                let mut buf = [0u8; 128];
+                if unsafe { f(dev, buf.as_mut_ptr().cast(), 128) } == NVML_SUCCESS {
                     c_buf_to_string(&buf)
                 } else {
                     None
                 }
-            })
-            .unwrap_or_else(|| "NVIDIA GPU".to_string());
-
+            };
+            let name = name_fn
+                .and_then(query)
+                .unwrap_or_else(|| format!("NVIDIA GPU {index}"));
+            let id = uuid.and_then(query).unwrap_or_default();
+            adapters.push((id, name));
+            handles.push(dev);
+        }
+        let Some(selected) = adapter_index(&adapters, preferred) else {
+            unsafe {
+                fn_shutdown();
+                FreeLibrary(module);
+            }
+            return None;
+        };
+        let device = handles[selected];
+        let name = adapters[selected].1.clone();
+        let fn_get_driver: Option<FnGetDriver> =
+            unsafe { load_sym(module, c"nvmlSystemGetDriverVersion") };
         let driver = fn_get_driver
             .and_then(|f| {
                 let mut buf = [0u8; 80];
@@ -157,6 +187,7 @@ impl NvmlReader {
             module,
             device,
             name,
+            adapters,
             driver,
             fn_shutdown,
             fn_get_temp: unsafe { load_sym(module, c"nvmlDeviceGetTemperature") },
@@ -253,4 +284,27 @@ fn c_buf_to_string(buf: &[u8]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&buf[..len]).trim().to_string())
+}
+
+fn adapter_index(devices: &[(String, String)], preferred: Option<&str>) -> Option<usize> {
+    if devices.is_empty() {
+        return None;
+    }
+    Some(
+        devices
+            .iter()
+            .position(|(id, _)| !id.is_empty() && Some(id.as_str()) == preferred)
+            .unwrap_or_default(),
+    )
+}
+
+#[test]
+fn stable_gpu_selection_and_removal() {
+    let mut devices = vec![("a".into(), "same".into()), ("b".into(), "same".into())];
+    assert_eq!(adapter_index(&devices, Some("b")), Some(1));
+    devices.reverse();
+    assert_eq!(adapter_index(&devices, Some("b")), Some(0));
+    devices.remove(0);
+    assert_eq!(adapter_index(&devices, Some("b")), Some(0));
+    assert_eq!(adapter_index(&[], None), None);
 }

@@ -2,24 +2,60 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  windows-build-and-test:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [x86_64-pc-windows-gnu, x86_64-pc-windows-msvc]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native Rust host
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-${{ matrix.host }} --profile minimal --component rustfmt,clippy
+          rustup override set stable-${{ matrix.host }}
+          rustc -Vv
+      - run: cargo fmt --all -- --check
+      - run: cargo check --locked -p aigo-proto --no-default-features
+      - run: cargo test --locked -p aigo-proto --no-default-features
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked --release -p aigo-rs -p aigo-cli
+      - name: Offline preview and binary sizes
+        shell: pwsh
+        run: |
+          foreach ($theme in 'cyber','minimal','clock','themes/mirx/aigo_vm_telemetry.mirx') {
+            $file = "target/preview-$([IO.Path]::GetFileNameWithoutExtension($theme)).jpg"
+            & ./target/release/aigo-rs.exe --theme $theme --sample-preview --export-preview $file | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Preview failed for $theme" }
+            Add-Type -AssemblyName System.Drawing
+            $image = [Drawing.Image]::FromFile((Resolve-Path $file).Path)
+            try {
+              if ($image.Width -ne 320 -or $image.Height -ne 320) { throw "Invalid preview dimensions" }
+            } finally { $image.Dispose() }
+          }
+          foreach ($file in Get-ChildItem target/release/*.exe) {
+            "$($file.Name) $($file.Length) bytes" >> $env:GITHUB_STEP_SUMMARY
+          }
+  minimum:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Check aigo-proto no_std
-        run: cargo check -p aigo-proto --no-default-features
-
-      - name: Run workspace unit tests
-        run: cargo test --workspace
-
-      - name: Build release binaries
-        run: cargo build --release -p aigo-rs -p aigo-cli
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo check --locked --workspace --all-targets
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses sources

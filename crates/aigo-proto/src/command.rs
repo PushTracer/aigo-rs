@@ -313,10 +313,15 @@ impl ControlRequest {
         let invalid = ProtoError::InvalidArgument("invalid method, command or JSON fields");
         let (seq, date) = (self.seq_number, self.date_ms);
         if !self.command.is_phase1_safe() {
-            return Err(ProtoError::InvalidArgument("command outside safe allowlist"));
+            return Err(ProtoError::InvalidArgument(
+                "command outside safe allowlist",
+            ));
         }
         if self.command == Command::Conn {
-            return if self.method == Method::Post && self.content_type.is_none() && self.body.is_empty() {
+            return if self.method == Method::Post
+                && self.content_type.is_none()
+                && self.body.is_empty()
+            {
                 Ok(Self::conn(seq, date))
             } else {
                 Err(invalid)
@@ -378,7 +383,9 @@ impl ControlRequest {
     /// Encodes this request as a framed, zero-padded 1024-byte HID payload.
     pub fn to_hid_payload(&self) -> Result<[u8; HID_PAYLOAD_LEN], ProtoError> {
         if !self.command.is_phase1_safe() {
-            return Err(ProtoError::InvalidArgument("command outside safe allowlist"));
+            return Err(ProtoError::InvalidArgument(
+                "command outside safe allowlist",
+            ));
         }
         #[cfg(feature = "serde")]
         let request = self.checked()?;
@@ -441,14 +448,20 @@ impl ControlResponse {
                 if ack_number.is_some() {
                     return Err(ProtoError::InvalidResponse);
                 }
-                ack_number = Some(val.parse::<u32>().map_err(|_| ProtoError::InvalidResponse)?);
+                ack_number = Some(
+                    val.parse::<u32>()
+                        .map_err(|_| ProtoError::InvalidResponse)?,
+                );
             } else if key.eq_ignore_ascii_case("ContentType") {
                 content_type = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("ContentLength") {
                 if content_length.is_some() {
                     return Err(ProtoError::InvalidResponse);
                 }
-                content_length = Some(val.parse::<usize>().map_err(|_| ProtoError::InvalidResponse)?);
+                content_length = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| ProtoError::InvalidResponse)?,
+                );
             }
             headers.push((key.to_string(), val.to_string()));
         }
