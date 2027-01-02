@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AIGO-RS — 爱国者冰魄 R360 / Byyeetek 水冷屏开源轻量控制软件 (Rust + mirui)</title>
+  <meta name="description" content="AIGO-RS 是基于纯 Rust + mirui 0.65 打造的爱国者冰魄 R360 与 Byyeetek USB 水冷屏开源原生控制软件。主程序仅约 12.1 MiB，支持 4K HiDPI 界面、10–30 FPS 原生视频循环、29 项只读硬件监控、自由排版与 .mirx 动态主题、关机睡眠自动息屏，硬拦截刷机模式。" />
+  <meta name="keywords" content="爱国者水冷屏,冰魄 R360,AIGO-RS,Byyeetek,AIGO.exe 替代,水冷屏幕控制软件,Rust,mirui,mirvm,开源,320x320,关机息屏,USB HID" />
+  <meta name="author" content="PushTracer" />
+  <meta name="robots" content="index, follow" />
+  <meta name="theme-color" content="#000000" />
+  <link rel="canonical" href="https://pushtracer.github.io/aigo-rs/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://pushtracer.github.io/aigo-rs/" />
+  <link rel="alternate" hreflang="en" href="https://pushtracer.github.io/aigo-rs/?lang=en" />
+  <link rel="alternate" hreflang="x-default" href="https://pushtracer.github.io/aigo-rs/" />
+  <link rel="icon" type="image/png" href="assets/icon.png" />
+  <link rel="apple-touch-icon" href="assets/icon.png" />
+
+  <!-- OpenGraph -->
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="AIGO-RS" />
+  <meta property="og:title" content="AIGO-RS — 爱国者冰魄 R360 水冷屏开源轻量控制软件" />
+  <meta property="og:description" content="将 500+ MB 的 Electron 控制软件精简为约 12.1 MiB 的原生 Rust 应用。4K 清晰、10–30 FPS 原生视频循环、29 项只读监控、关机自动息屏。" />
+  <meta property="og:url" content="https://pushtracer.github.io/aigo-rs/" />
+  <meta property="og:image" content="https://pushtracer.github.io/aigo-rs/assets/01_overview.png" />
+  <meta property="og:image:alt" content="AIGO-RS 4K HiDPI 桌面控制界面" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:locale:alternate" content="en_US" />
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="AIGO-RS — 爱国者冰魄 R360 / Byyeetek 水冷屏开源控制软件" />
+  <meta name="twitter:description" content="纯 Rust + mirui 0.65 原生控制中心：约 12.1 MiB、10–30 FPS 视频循环、29 项只读硬件监控、关机睡眠自动息屏。" />
+  <meta name="twitter:image" content="https://pushtracer.github.io/aigo-rs/assets/01_overview.png" />
+
+  <!-- Structured Data: SoftwareApplication -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "AIGO-RS",
+    "alternateName": ["AIGO-RS 水冷屏控制中心", "爱国者冰魄 R360 开源控制软件"],
+    "softwareVersion": "1.2.3",
+    "operatingSystem": "Windows 10, Windows 11 (x64)",
+    "applicationCategory": "UtilitiesApplication",
+    "description": "面向爱国者冰魄 R360 与 Byyeetek USB 一体式水冷屏的轻量开源原生 Rust + mirui 0.65 控制软件，支持 4K HiDPI 界面、原生视频循环、29 项只读监控、自由排版与关机自动息屏。",
+    "url": "https://pushtracer.github.io/aigo-rs/",
+    "downloadUrl": "https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip",
+    "releaseNotes": "https://github.com/PushTracer/aigo-rs/releases/tag/v1.2.3",
+    "codeRepository": "https://github.com/PushTracer/aigo-rs",
+    "license": "https://github.com/PushTracer/aigo-rs/blob/main/LICENSE-MIT",
+    "screenshot": "https://pushtracer.github.io/aigo-rs/assets/01_overview.png",
+    "fileSize": "6.4MB",
+    "author": {
+      "@type": "Person",
+      "name": "PushTracer",
+      "url": "https://github.com/PushTracer"
+    },
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    }
+  }
+  </script>
+
+  <!-- Structured Data: FAQPage -->
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "原版 AIGO.exe 占内存且 4K 屏发糊，AIGO-RS 改善了什么？",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "AIGO-RS 使用纯 Rust 与 mirui 0.65 原生渲染，主程序约 12.1 MiB（压缩包 6.4 MB），取代 500+ MB 的 Electron 套件。桌面界面直出 4K HiDPI RGBA8888 像素，搭配平滑 TrueType 字体，并在最小化至托盘时自动释放 4K 帧缓冲与按需停用不需要的传感器轮询。"
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "关机或睡眠后冷头还在循环出厂 Logo 怎么办？",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "AIGO-RS 通过隐藏顶层窗口接管 Windows WM_QUERYENDSESSION、WM_ENDSESSION、PBT_APMSUSPEND 及锁屏事件，同步暂停推流并发送 realtimeDisplay(false)、displayInSleep 与 power(suspend) 息屏序列，告别关机后持续循环 Logo 动画。如主板开启关机 USB 常供电，建议配合关闭休眠保持显示并开启 BIOS ErP。"
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "如何显示 CPU 温度和水泵转速？会改写硬件参数吗？",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "NVIDIA 显卡通过 nvml.dll 直接读取，CPU 占用、内存、磁盘、网络通过 Win32 只读 API 获取。若需补充 CPU 温度、功耗或水泵转速，只需开启 HWiNFO64、AIDA64、MSI Afterburner 或 LibreHardwareMonitor 共享内存，软件即可只读桥接，并在硬件监控面板为 9 项指标逐项选择首选来源。绝不写入 Super-IO、MSR 或风扇控制器。"
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "AIGO-RS 会不会误刷固件或损坏水冷？",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "不会。软件在协议层与传输层双重硬拦截固件刷写 Bootloader（VID 0x33C3 / PID 0x6677），绝不向其打开或发送任何数据包；所有传感器与风扇接口严格只读；不自动执行 reboot、recovery、snSet 或 mediaDelete。"
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "播放 MP4 等视频需要自己安装 FFmpeg 吗？",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "不需要。AIGO-RS 直接调用 Windows 原生 Media Foundation 无缝循环解码 MP4、MOV、MKV、AVI、WMV 以及 GIF 和静态图片，支持 10 / 15 / 20 / 24 / 30 FPS 五档自选、PTS 1.0× 实时同步、鼠标拖拽平移和滚轮无级缩放。"
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "支持哪些型号？如何升级或回退版本？",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "目前已在爱国者冰魄 R360（VID 0x1D6B / PID 0x011D，320×320，固件 V1.2.7）实机完整验证，设备表同时收录 0x0103 至 0x0172 共 10 个同系 PID。软件为绿色便携包，升级前建议备份配置与主题，退出旧版及原版 AIGO.exe，解压到新目录运行即可；如需回退到 v1.2.2，解压对应版本并搭配匹配配置与动态模块。"
+        }
+      }
+    ]
+  }
+  </script>
+
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Sticky Frosted-Glass Navigation -->
+  <header class="nav" role="banner">
+    <div class="nav-inner">
+      <a href="#top" class="nav-brand" aria-label="AIGO-RS">
+        <img src="assets/icon.png" alt="AIGO-RS 图标" width="24" height="24" />
+        <span>AIGO-RS</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#overview" data-i18n="nav.overview">概览</a>
+        <a href="#features" data-i18n="nav.features">特性</a>
+        <a href="#gallery" data-i18n="nav.gallery">界面</a>
+        <a href="#compare" data-i18n="nav.compare">对比</a>
+        <a href="#devices" data-i18n="nav.devices">兼容设备</a>
+        <a href="#faq" data-i18n="nav.faq">常见问题</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="lang-toggle" class="lang-btn" type="button" aria-label="切换语言 / Switch language">
+          <span class="lang-zh">中</span><span class="lang-sep">/</span><span class="lang-en">EN</span>
+        </button>
+        <a class="btn-pill btn-pill-sm btn-primary" href="https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip" data-i18n="nav.download">下载 v1.2.3</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section id="overview" class="hero section-dark">
+      <div class="hero-glow" aria-hidden="true"></div>
+      <div class="container hero-inner">
+        <p class="eyebrow" data-i18n="hero.eyebrow">AIGO-RS v1.2.3 · 开源原生水冷屏控制中心</p>
+        <h1 class="hero-title">
+          <span data-i18n="hero.title1">500 MB 缩至 12 MB。</span><br />
+          <span class="hero-title-accent" data-i18n="hero.title2">水冷屏，本该如此轻盈。</span>
+        </h1>
+        <p class="hero-subtitle" data-i18n="hero.subtitle">
+          基于纯 Rust 与 <code>mirui 0.65</code> / <code>mirvm 0.65</code> 从零打造的爱国者冰魄 R360 与 Byyeetek USB 水冷屏替代方案。4K HiDPI 锐利界面、五档原生视频循环、29 项只读硬件监控，关机睡眠自动息屏。
+        </p>
+
+        <div class="hero-cta">
+          <a class="btn-pill btn-primary" href="https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip" data-i18n="hero.ctaPrimary">免费下载 v1.2.3</a>
+          <a class="link-arrow" href="https://github.com/PushTracer/aigo-rs" target="_blank" rel="noopener noreferrer">
+            <span data-i18n="hero.ctaSecondary">浏览 GitHub 源码</span>
+            <span aria-hidden="true"> ›</span>
+          </a>
+        </div>
+        <p class="hero-meta" data-i18n="hero.meta">
+          Windows 10/11 x64 · 6.4 MB 绿色便携包 · MIT / Apache-2.0 · 含 SHA-256 校验
+        </p>
+
+        <!-- Interactive AIO Pump-Head Showcase -->
+        <div class="pump-showcase">
+          <div class="pump-ambient" aria-hidden="true"></div>
+          <div class="pump-bezel">
+            <div class="pump-ring">
+              <div class="pump-screen">
+                <img id="hero-screen-img" src="assets/live_telemetry_preview.jpg" width="320" height="320" alt="AIGO-RS 320×320 实机实时监控表盘" />
+                <div class="pump-glass" aria-hidden="true"></div>
+              </div>
+            </div>
+          </div>
+          <div class="segmented" role="tablist" aria-label="冷头屏幕预览切换">
+            <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-screen="assets/live_telemetry_preview.jpg" data-alt-zh="AIGO-RS 320×320 实机实时监控表盘" data-alt-en="AIGO-RS 320×320 hardware-rendered telemetry dashboard" data-i18n="hero.tabTelemetry">实时监控表盘</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-screen="assets/mirx_preview.jpg" data-alt-zh="AIGO-RS 320×320 .mirx 动态模块渲染画面" data-alt-en="AIGO-RS 320×320 .mirx dynamic module preview" data-i18n="hero.tabMirx">.mirx 动态模块</button>
+          </div>
+          <p id="hero-screen-caption" class="pump-caption" data-i18n="hero.captionTelemetry">实机渲染 320×320 抗锯齿仪表盘 · Segoe UI + mirui 0.65 矢量弧表</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Key Metrics Strip -->
+    <section class="metrics-strip section-dark-elevated" aria-label="核心指标">
+      <div class="container metrics-grid">
+        <div class="metric-item reveal">
+          <div class="metric-value">~12.1 MiB</div>
+          <div class="metric-label" data-i18n="metrics.m1">主程序体积 · 较 500+ MB 原版缩减 97%</div>
+        </div>
+        <div class="metric-item reveal">
+          <div class="metric-value">30 FPS</div>
+          <div class="metric-label" data-i18n="metrics.m2">五档自选帧率 · PTS 1.0× 实时同步</div>
+        </div>
+        <div class="metric-item reveal">
+          <div class="metric-value" data-i18n="metrics.v3">0 轮询</div>
+          <div class="metric-label" data-i18n="metrics.m3">最小化释放 4K 缓冲 · 按需采集传感器</div>
+        </div>
+        <div class="metric-item reveal">
+          <div class="metric-value" data-i18n="metrics.v4">100% 只读</div>
+          <div class="metric-label" data-i18n="metrics.m4">硬拦截刷机模式 · 绝不写入风扇调速</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bento Grid Feature Showcase -->
+    <section id="features" class="section-dark section-pad">
+      <div class="container">
+        <div class="section-header reveal">
+          <p class="eyebrow" data-i18n="features.eyebrow">重新设计</p>
+          <h2 class="section-title" data-i18n="features.title">每一帧，都为轻快与克制而生。</h2>
+          <p class="section-desc" data-i18n="features.desc">抛开沉重的浏览器壳，从 USB 协议、视频解码到桌面绘制全部原生重写。</p>
+        </div>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-wide reveal">
+            <span class="bento-kicker" data-i18n="features.c1.kicker">媒体引擎</span>
+            <h3 class="bento-title" data-i18n="features.c1.title">原生视频循环与手势裁剪</h3>
+            <p class="bento-text" data-i18n="features.c1.text">直接调用 Windows Media Foundation 无缝循环解码 MP4、MOV、MKV、AVI、WMV、GIF 与静态图片，无需额外安装 FFmpeg。支持 10 / 15 / 20 / 24 / 30 FPS 五档自选、PTS 1.0× 实时同步、鼠标拖拽平移与滚轮缩放，配合后台首帧解码与按处理器能力启用的 JPEG 编码加速。</p>
+            <div class="pill-row">
+              <span class="spec-chip">10–30 FPS</span>
+              <span class="spec-chip" data-i18n="features.c1.chip2">零 FFmpeg 依赖</span>
+              <span class="spec-chip" data-i18n="features.c1.chip3">拖拽 / 滚轮缩放</span>
+              <span class="spec-chip" data-i18n="features.c1.chip4">分类素材库</span>
+            </div>
+          </article>
+
+          <article class="bento-card reveal">
+            <span class="bento-kicker" data-i18n="features.c2.kicker">视觉体验</span>
+            <h3 class="bento-title" data-i18n="features.c2.title">4K HiDPI 黑曜石原生界面</h3>
+            <p class="bento-text" data-i18n="features.c2.text"><code>mirui 0.65</code> 直出 4K RGBA8888 物理像素，搭配 <code>ab_glyph</code> 平滑抗锯齿 TrueType 字体。拒绝发糊与像素风，最小化至系统托盘后自动释放 4K 帧缓冲。</p>
+          </article>
+
+          <article class="bento-card reveal">
+            <span class="bento-kicker" data-i18n="features.c3.kicker">电源管理</span>
+            <h3 class="bento-title" data-i18n="features.c3.title">关机、睡眠与锁屏自动息屏</h3>
+            <p class="bento-text" data-i18n="features.c3.text">接管 <code>WM_QUERYENDSESSION</code>、<code>WM_ENDSESSION</code>、<code>PBT_APMSUSPEND</code> 与锁屏事件，同步暂停推流并发送息屏序列，告别关机后冷头持续循环出厂 Logo。</p>
+          </article>
+
+          <article class="bento-card bento-wide reveal">
+            <span class="bento-kicker" data-i18n="features.c4.kicker">双轨主题引擎</span>
+            <h3 class="bento-title" data-i18n="features.c4.title">自由排版工作室与 .mirx 动态沙箱</h3>
+            <p class="bento-text" data-i18n="features.c4.text">轨道 A 提供拖拽排版、宽屏比例保持、最高 8 倍画布缩放、三语指标搜索、组件告警与便携主题包；轨道 B 完整集成 <code>mirvm 0.65</code> 沙箱引擎，支持只读 <code>"aigo"</code> API、100,000 fuel 限制、原子热重载与故障自动隔离回退。</p>
+            <div class="pill-row">
+              <span class="spec-chip" data-i18n="features.c4.chip1">8× 编辑缩放</span>
+              <span class="spec-chip" data-i18n="features.c4.chip2">7 套 TrueType 字体</span>
+              <span class="spec-chip" data-i18n="features.c4.chip3">温度告警 40–115 °C</span>
+              <span class="spec-chip" data-i18n="features.c4.chip4">.mirx 热重载</span>
+            </div>
+          </article>
+
+          <article class="bento-card reveal">
+            <span class="bento-kicker" data-i18n="features.c5.kicker">硬件遥测</span>
+            <h3 class="bento-title" data-i18n="features.c5.title">29 项只读监控与多源优选</h3>
+            <p class="bento-text" data-i18n="features.c5.text">直连 <code>nvml.dll</code> 与 Win32 只读 API，支持 HWiNFO64、AIDA64、MSI Afterburner、LibreHardwareMonitor 共享内存桥接；9 项指标可逐项指定首选来源并在失效时自动回退。</p>
+          </article>
+
+          <article class="bento-card reveal">
+            <span class="bento-kicker" data-i18n="features.c6.kicker">安全与自动化</span>
+            <h3 class="bento-title" data-i18n="features.c6.title">双层硬拦截与自动场景</h3>
+            <p class="bento-text" data-i18n="features.c6.text">协议与传输层双重屏蔽 Bootloader <code>0x33C3:0x6677</code>，所有传感器严格只读。支持自动场景轮播（默认关闭）及零遥测可选 GitHub 更新检查。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interactive 4K UI Gallery -->
+    <section id="gallery" class="section-dark-elevated section-pad">
+      <div class="container">
+        <div class="section-header reveal">
+          <p class="eyebrow" data-i18n="gallery.eyebrow">界面一览</p>
+          <h2 class="section-title" data-i18n="gallery.title">4K 原生渲染，每一个像素都清晰锐利。</h2>
+          <p class="section-desc" data-i18n="gallery.desc">以下是 AIGO-RS 桌面控制中心的 2× HiDPI 实拍截图。</p>
+        </div>
+
+        <div class="segmented gallery-tabs reveal" role="tablist" aria-label="界面截图切换">
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true"
+            data-img="assets/01_overview.png"
+            data-caption-zh="冷头总览 — 一眼掌握设备连接、亮度、旋转、电源策略与实时预览画面。"
+            data-caption-en="Overview — Connection status, brightness, rotation, power policy, and live preview at a glance."
+            data-i18n="gallery.t1">冷头总览</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false"
+            data-img="assets/02_media_fps.png"
+            data-caption-zh="画面裁剪与帧率 — 拖拽平移、滚轮缩放、10–30 FPS 五档切换与分类素材库。"
+            data-caption-en="Media & FPS — Drag-to-pan, scroll-to-zoom, 10–30 FPS selector, and categorized library."
+            data-i18n="gallery.t2">画面裁剪与帧率</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false"
+            data-img="assets/03_editor.png"
+            data-caption-zh="自由排版工作室 — 29 项只读硬件指标、字体颜色自由组合与 .mirx 动态主题管理。"
+            data-caption-en="Theme Studio — 29 read-only metrics, custom fonts & colors, and .mirx module management."
+            data-i18n="gallery.t3">自由排版工作室</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false"
+            data-img="assets/04_diagnostics.png"
+            data-caption-zh="CPU 与内存诊断 — 实时展示本程序 CPU%、渲染负载、内存分布与活跃传感器。"
+            data-caption-en="Diagnostics — Live app CPU%, render latency, memory breakdown, and active sensors."
+            data-i18n="gallery.t4">CPU 与内存诊断</button>
+        </div>
+
+        <figure class="window-frame reveal">
+          <div class="window-bar" aria-hidden="true">
+            <span class="win-dot"></span>
+            <span class="win-dot"></span>
+            <span class="win-dot"></span>
+            <span class="win-title">AIGO-RS</span>
+          </div>
+          <div class="window-body">
+            <img id="gallery-img" src="assets/01_overview.png" alt="AIGO-RS 冷头总览 2× HiDPI 截图" loading="lazy" />
+          </div>
+          <figcaption id="gallery-caption" class="window-caption" data-i18n="gallery.c1">
+            冷头总览 — 一眼掌握设备连接、亮度、旋转、电源策略与实时预览画面。
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <!-- Comparison Table (Light Apple Band) -->
+    <section id="compare" class="section-light section-pad">
+      <div class="container">
+        <div class="section-header reveal">
+          <p class="eyebrow eyebrow-light" data-i18n="compare.eyebrow">规格对比</p>
+          <h2 class="section-title section-title-light" data-i18n="compare.title">轻到看不见，强到刚刚好。</h2>
+          <p class="section-desc section-desc-light" data-i18n="compare.desc">与原版 AIGO v1.5.6 官方控制软件的核心指标对照。</p>
+        </div>
+
+        <div class="table-card reveal">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th data-i18n="compare.colMetric">对比项目</th>
+                <th data-i18n="compare.colOfficial">原版 AIGO v1.5.6</th>
+                <th class="col-highlight" data-i18n="compare.colOurs">AIGO-RS v1.2.3</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="compare.r1.k">技术架构</td>
+                <td data-i18n="compare.r1.a">Electron 25 + Chromium 114 + OpenCV + FFmpeg</td>
+                <td class="col-highlight" data-i18n="compare.r1.b">纯 Rust + mirui 0.65 + mirvm 0.65</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r2.k">主程序体积</td>
+                <td data-i18n="compare.r2.a">500+ MB</td>
+                <td class="col-highlight" data-i18n="compare.r2.b">~12.1 MiB（压缩包 6.4 MB）</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r3.k">视频推流帧率</td>
+                <td data-i18n="compare.r3.a">23.08 FPS（离屏截图）</td>
+                <td class="col-highlight" data-i18n="compare.r3.b">10 / 15 / 20 / 24 / 30 FPS 自选（PTS 实时同步）</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r4.k">桌面 4K 清晰度</td>
+                <td data-i18n="compare.r4.a">网页缩放易发糊、高内存</td>
+                <td class="col-highlight" data-i18n="compare.r4.b">直出 4K HiDPI + 平滑抗锯齿 TrueType</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r5.k">后台节能策略</td>
+                <td data-i18n="compare.r5.a">持续全量轮询</td>
+                <td class="col-highlight" data-i18n="compare.r5.b">释放 4K 缓冲 + TelemetryMask 按需采集（纯画面 0 轮询）</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r6.k">主题与扩展能力</td>
+                <td data-i18n="compare.r6.a">固定模板</td>
+                <td class="col-highlight" data-i18n="compare.r6.b">自由排版 JSON 工作室 + 沙箱化 .mirx 热重载</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r7.k">关机 / 睡眠息屏</td>
+                <td data-i18n="compare.r7.a">常遇关机循环出厂 Logo</td>
+                <td class="col-highlight" data-i18n="compare.r7.b">接管系统电源与锁屏事件，同步发送息屏序列</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r8.k">硬件安全与许可</td>
+                <td data-i18n="compare.r8.a">闭源商业软件</td>
+                <td class="col-highlight" data-i18n="compare.r8.b">硬拦截 0x33C3:0x6677 · 只读传感器 · MIT / Apache-2.0</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="table-footnote" data-i18n="compare.footnote">
+          注：v1.2.1 起以合成 H.264 与模拟 HID 验证五档播放；1088×1088 单帧 ~9.6 ms 与 ~4.5 ms USB 时延来自历史实机记录（冰魄 R360）。
+        </p>
+      </div>
+    </section>
+
+    <!-- Compatible Devices & Safety -->
+    <section id="devices" class="section-white section-pad">
+      <div class="container">
+        <div class="section-header reveal">
+          <p class="eyebrow eyebrow-light" data-i18n="devices.eyebrow">兼容与安全</p>
+          <h2 class="section-title section-title-light" data-i18n="devices.title">为爱国者冰魄 R360 验证，为同系设备而生。</h2>
+        </div>
+
+        <div class="featured-device reveal">
+          <div class="featured-badge" data-i18n="devices.verified">实机完全验证</div>
+          <div class="featured-info">
+            <h3 data-i18n="devices.r360Title">爱国者冰魄 R360 · 320×320</h3>
+            <p data-i18n="devices.r360Desc">项目代号 <code>C03P05S0273</code> · 嵌入式 Linux <code>V1.2.7</code> · 实时推流、亮度、旋转、电源控制与关机息屏均已验证。</p>
+          </div>
+          <div class="featured-id">VID 0x1D6B<br />PID 0x011D</div>
+        </div>
+
+        <div class="pid-grid reveal" aria-label="同系设备 PID 列表">
+          <div class="pid-card pid-card-verified"><strong>0x011D</strong><span>C03P05S0273</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0103</strong><span>C03P02S1099</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0113</strong><span>C03P04S0600</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0120</strong><span>C03P06S0340</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0136</strong><span>C03P07S0599</span><em>RTOS</em></div>
+          <div class="pid-card"><strong>0x0137</strong><span>C03P08S0400</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0138</strong><span>C03P09S0273</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0139</strong><span>C03P0AS0340</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0171</strong><span>C03P0ES1099</span><em>Linux</em></div>
+          <div class="pid-card"><strong>0x0172</strong><span>C03P0FS0600</span><em>Linux</em></div>
+        </div>
+
+        <div class="safety-card reveal">
+          <div class="safety-icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+          </div>
+          <div>
+            <h3 data-i18n="safety.title">不可妥协的硬件安全红线</h3>
+            <p data-i18n="safety.desc">协议层（<code>aigo-proto</code>）与传输层（<code>aigo-transport</code>）双重硬拦截固件刷写 Bootloader（<strong>VID 0x33C3 / PID 0x6677</strong>），绝不向其发送任何数据包。所有 CPU / GPU / 水泵 / 风扇传感器接口严格只读，绝不写入 Super-IO、MSR 或风扇控制器；默认自动更新检查仅按需访问 GitHub Releases，不发送设备标识、传感器、路径或画面。</p>
+          </div>
+        </div>
+
+        <!-- 3-Step Quick Start -->
+        <div class="quickstart-wrap reveal">
+          <h3 class="sub-heading" data-i18n="start.title">三步上手，绿色免安装</h3>
+          <div class="steps-grid">
+            <div class="step-card">
+              <span class="step-num">01</span>
+              <h4 data-i18n="start.s1.t">退出原版 AIGO.exe</h4>
+              <p data-i18n="start.s1.d">Windows HID 句柄为独占模式，运行前请先从系统托盘退出旧版与原版 AIGO.exe。</p>
+            </div>
+            <div class="step-card">
+              <span class="step-num">02</span>
+              <h4 data-i18n="start.s2.t">解压便携压缩包</h4>
+              <p data-i18n="start.s2.d">下载 6.4 MB 的 Windows x64 压缩包，完整解压到任意新目录（升级前建议备份设置与主题）。</p>
+            </div>
+            <div class="step-card">
+              <span class="step-num">03</span>
+              <h4 data-i18n="start.s3.t">运行 aigo-rs.exe</h4>
+              <p data-i18n="start.s3.d">双击启动控制台，即可使用托盘、开机自启（--minimized）以及锁屏/关机自动息屏。</p>
+            </div>
+          </div>
+          <div class="cli-card">
+            <div class="cli-header">aigo-cli.exe</div>
+            <pre><code data-i18n="cli.code">.\aigo-cli.exe list             # 列出兼容设备
+.\aigo-cli.exe probe            # 探活与固件信息
+.\aigo-cli.exe brightness 80    # 调整屏幕亮度
+.\aigo-cli.exe rotate 270       # 旋转画面方向</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ Section -->
+    <section id="faq" class="section-light section-pad">
+      <div class="container faq-container">
+        <div class="section-header reveal">
+          <p class="eyebrow eyebrow-light" data-i18n="faq.eyebrow">常见问题</p>
+          <h2 class="section-title section-title-light" data-i18n="faq.title">你想知道的，都在这里。</h2>
+        </div>
+
+        <div class="faq-list reveal">
+          <details class="faq-item">
+            <summary data-i18n="faq.q1">原版 AIGO.exe 占内存且 4K 屏发糊，AIGO-RS 改善了什么？</summary>
+            <p data-i18n="faq.a1">AIGO-RS 使用纯 Rust 与 mirui 0.65 原生渲染，主程序约 12.1 MiB（压缩包 6.4 MB），取代 500+ MB 的 Electron 套件。桌面界面直出 4K HiDPI RGBA8888 像素，搭配平滑 TrueType 字体，并在最小化至托盘时自动释放 4K 帧缓冲与按需停用不需要的传感器轮询。</p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="faq.q2">关机或睡眠后冷头还在循环出厂 Logo 怎么办？</summary>
+            <p data-i18n="faq.a2">AIGO-RS 通过隐藏顶层窗口接管 Windows WM_QUERYENDSESSION、WM_ENDSESSION、PBT_APMSUSPEND 及锁屏事件，同步暂停推流并发送 realtimeDisplay(false)、displayInSleep 与 power(suspend) 息屏序列，告别关机后持续循环 Logo 动画。如主板开启关机 USB 常供电，建议配合关闭休眠保持显示并开启 BIOS ErP。</p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="faq.q3">如何显示 CPU 温度和水泵转速？会改写硬件参数吗？</summary>
+            <p data-i18n="faq.a3">NVIDIA 显卡通过 nvml.dll 直接读取，CPU 占用、内存、磁盘、网络通过 Win32 只读 API 获取。若需补充 CPU 温度、功耗或水泵转速，只需开启 HWiNFO64、AIDA64、MSI Afterburner 或 LibreHardwareMonitor 共享内存，软件即可只读桥接，并在硬件监控面板为 9 项指标逐项选择首选来源。绝不写入 Super-IO、MSR 或风扇控制器。</p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="faq.q4">AIGO-RS 会不会误刷固件或损坏水冷？</summary>
+            <p data-i18n="faq.a4">不会。软件在协议层与传输层双重硬拦截固件刷写 Bootloader（VID 0x33C3 / PID 0x6677），绝不向其打开或发送任何数据包；所有传感器与风扇接口严格只读；不自动执行 reboot、recovery、snSet 或 mediaDelete。</p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="faq.q5">播放 MP4 等视频需要自己安装 FFmpeg 吗？</summary>
+            <p data-i18n="faq.a5">不需要。AIGO-RS 直接调用 Windows 原生 Media Foundation 无缝循环解码 MP4、MOV、MKV、AVI、WMV 以及 GIF 和静态图片，支持 10 / 15 / 20 / 24 / 30 FPS 五档自选、PTS 1.0× 实时同步、鼠标拖拽平移和滚轮无级缩放。</p>
+          </details>
+          <details class="faq-item">
+            <summary data-i18n="faq.q6">支持哪些型号？如何升级或回退版本？</summary>
+            <p data-i18n="faq.a6">目前已在爱国者冰魄 R360（VID 0x1D6B / PID 0x011D，320×320，固件 V1.2.7）实机完整验证，设备表同时收录 0x0103 至 0x0172 共 10 个同系 PID。软件为绿色便携包，升级前建议备份配置与主题，退出旧版及原版 AIGO.exe，解压到新目录运行即可；如需回退到 v1.2.2，解压对应版本并搭配匹配配置与动态模块。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- Final CTA Band -->
+    <section class="section-dark cta-band">
+      <div class="container cta-inner reveal">
+        <img src="assets/icon.png" alt="AIGO-RS" width="64" height="64" class="cta-icon" />
+        <h2 class="cta-title" data-i18n="cta.title">现在就让水冷屏轻盈起来。</h2>
+        <p class="cta-desc" data-i18n="cta.desc">免费、开源、无广告、绿色免安装。专为 Windows 10 / 11 x64 打造。</p>
+        <div class="hero-cta">
+          <a class="btn-pill btn-primary" href="https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip" data-i18n="cta.primary">下载 Windows x64 便携包 (v1.2.3)</a>
+          <a class="link-arrow" href="https://github.com/PushTracer/aigo-rs/releases/download/v1.2.3/aigo-rs-v1.2.3-windows-x64.zip.sha256" target="_blank" rel="noopener noreferrer">
+            <span data-i18n="cta.sha">SHA-256 校验</span><span aria-hidden="true"> ›</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Minimal Apple-Style Footer -->
+  <footer class="footer section-dark" role="contentinfo">
+    <div class="container footer-inner">
+      <p class="footer-note" data-i18n="footer.note">
+        AIGO-RS 与爱国者（AIGO）/ Byyeetek 官方无隶属关系。本项目为社区开源替代软件，基于 MIT / Apache-2.0 双许可协议发布。
+      </p>
+      <div class="footer-row">
+        <span>© 2026 PushTracer · AIGO-RS</span>
+        <nav class="footer-links" aria-label="页脚链接">
+          <a href="https://github.com/PushTracer/aigo-rs" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/PushTracer/aigo-rs/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+          <a href="https://github.com/PushTracer/byyeetek-aigo-protocol" target="_blank" rel="noopener noreferrer" data-i18n="footer.protocol">协议逆向仓库</a>
+          <a href="https://github.com/PushTracer/aigo-rs/blob/main/AGENTS.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.agents">AI 开发指南</a>
+          <a href="https://github.com/PushTracer/aigo-rs/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.changelog">更新日志</a>
+          <a href="https://github.com/PushTracer/aigo-rs/blob/main/LICENSE-MIT" target="_blank" rel="noopener noreferrer">MIT / Apache-2.0</a>
+        </nav>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

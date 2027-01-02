@@ -4,11 +4,13 @@
   <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
   <p><strong>Lightweight native Rust + <a href="https://github.com/W-Mai/mirui">mirui</a> control center for AIGO / Byyeetek USB AIO LCD displays</strong></p>
   <p>
+    <a href="https://pushtracer.github.io/aigo-rs/?lang=en"><img alt="Website" src="https://img.shields.io/badge/website-pushtracer.github.io%2Faigo--rs-0071e3?style=flat-square" /></a>
     <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.2.3-00dcff?style=flat-square" /></a>
     <img alt="Rust" src="https://img.shields.io/badge/rust-tested%201.101.0-orange?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
   </p>
+  <p><a href="https://pushtracer.github.io/aigo-rs/?lang=en"><strong>Official Website: https://pushtracer.github.io/aigo-rs/</strong></a></p>
 </div>
 
 ---

@@ -4,11 +4,13 @@
   <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p><strong>轻量、原生、低延迟的爱国者冰魄 R360 / Byyeetek 水冷屏控制软件（Rust + mirui）</strong></p>
   <p>
+    <a href="https://pushtracer.github.io/aigo-rs/"><img alt="Website" src="https://img.shields.io/badge/官网-pushtracer.github.io%2Faigo--rs-0071e3?style=flat-square" /></a>
     <a href="https://github.com/PushTracer/aigo-rs/releases"><img alt="Release" src="https://img.shields.io/badge/release-v1.2.3-00dcff?style=flat-square" /></a>
     <img alt="Rust" src="https://img.shields.io/badge/rust-tested%201.101.0-orange?style=flat-square" />
     <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-green?style=flat-square" />
     <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" />
   </p>
+  <p><a href="https://pushtracer.github.io/aigo-rs/"><strong>访问官网：https://pushtracer.github.io/aigo-rs/</strong></a></p>
 </div>
 
 ---
